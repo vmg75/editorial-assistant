@@ -1,0 +1,38 @@
+{
+  "channels": {
+    "telegram_main": {
+      "type": "telegram",
+      "label": "Telegram"
+    },
+    "website": {
+      "type": "site",
+      "label": "Сайт"
+    },
+    "telegram_digest": {
+      "type": "telegram",
+      "label": "Telegram · дайджест"
+    }
+  },
+  "presets": {
+    "telegram": {
+      "label": "Telegram",
+      "channels": [
+        "telegram_main"
+      ]
+    },
+    "telegram_and_site": {
+      "label": "Telegram + сайт",
+      "channels": [
+        "telegram_main",
+        "website"
+      ]
+    },
+    "telegram_pair": {
+      "label": "Два Telegram-канала",
+      "channels": [
+        "telegram_main",
+        "telegram_digest"
+      ]
+    }
+  }
+}

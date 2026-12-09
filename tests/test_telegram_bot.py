@@ -1,0 +1,211 @@
+import base64
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from editorial_assistant.collectors.base import Candidate
+from editorial_assistant.collectors.yandex import YandexSearch
+from editorial_assistant.editorial.orchestrator import Orchestrator
+from editorial_assistant.editorial.store import EditorialStore
+from editorial_assistant.models.routing import ModelChoice, Models
+from editorial_assistant.telegram.bot import EditorBot
+from editorial_assistant.telegram.env import load_env
+from test_editorial_workflow import RecordedAnalysis, RecordedIllustrator, RecordedWriter
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ImmediateExecutor:
+    def submit(self, function, *args):
+        function(*args)
+
+    def shutdown(self):
+        pass
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.messages = []
+        self.documents = []
+        self.answers = []
+
+    def message(self, editor, text, keyboard=None, *, reply=False):
+        self.messages.append((editor, text, keyboard, reply))
+        return len(self.messages)
+
+    def document(self, *packet):
+        self.documents.append(packet)
+
+    def answer(self, callback_id, text=""):
+        self.answers.append((callback_id, text))
+
+    def button(self, name):
+        for _, _, keyboard, _ in reversed(self.messages):
+            for row in keyboard or []:
+                for button in row:
+                    if button["text"] == name:
+                        return button["callback_data"]
+        raise AssertionError(f"Нет кнопки {name}")
+
+
+class SearchFixture:
+    def __init__(self):
+        self.queries = []
+
+    def collect(self, query):
+        self.queries.append(query)
+        return [
+            Candidate("https://example.org/a", "Первая новость"),
+            Candidate("https://example.org/b", "Вторая новость"),
+            Candidate("https://example.org/a?utm_source=x", "Повтор"),
+        ]
+
+
+class BotTest(unittest.TestCase):
+    def test_runtime_settings_are_literal_and_exported_values_win(self):
+        fixture = self.path.parent / "test-settings.txt"
+        fixture.write_text(
+            'EDITORIAL_BOT_ID=42\nEDITORIAL_SEARCH_QUERY="этикет: театр"\n'
+            "OPENROUTER_API_KEY=\nEDITORIAL_EDITOR_IDS=17,18 # test\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"EDITORIAL_BOT_ID": "99"}, clear=True):
+            load_env(fixture)
+            self.assertEqual(os.environ["EDITORIAL_BOT_ID"], "99")
+            self.assertEqual(os.environ["EDITORIAL_SEARCH_QUERY"], "этикет: театр")
+            self.assertEqual(os.environ["EDITORIAL_EDITOR_IDS"], "17,18")
+            self.assertEqual(os.environ["OPENROUTER_API_KEY"], "")
+
+    def setUp(self):
+        storage = TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        self.path = Path(storage.name) / "bot.sqlite3"
+        self.telegram = FakeTelegram()
+        self.search = SearchFixture()
+        self.writer = RecordedWriter()
+        self.illustrator = RecordedIllustrator()
+        model_routes = {
+            "analysis": ModelChoice("analysis", "sample"), "text": ModelChoice("text", "sample"),
+            "image": ModelChoice("image", "sample"),
+        }
+        models = Models(model_routes, {"analysis": RecordedAnalysis(), "text": self.writer},
+                        {"image": self.illustrator})
+        channels = json.loads((ROOT / "examples/channels.json").read_text(encoding="utf-8"))
+        self.workflow = Orchestrator(models, channels)
+        self.counter = 100
+        self.restart()
+
+    def restart(self):
+        self.store = EditorialStore(self.path)
+        self.bot = EditorBot(self.telegram, self.store, self.workflow, {"fixture": self.search}, [42], "этикет")
+        self.bot.close()
+        self.bot.executor = ImmediateExecutor()
+
+    def send(self, text, reply=None, actor=42, update_id=None):
+        self.counter += 1
+        self.bot.handle({"update_id": update_id or self.counter, "message": {
+            "chat": {"id": actor, "type": "private"}, "from": {"id": actor},
+            "text": text, "reply_to_message": {"message_id": reply},
+        }})
+
+    def click(self, label, *, token=None, actor=42):
+        self.counter += 1
+        self.bot.handle({"update_id": self.counter, "callback_query": {
+            "id": str(self.counter), "data": token or self.telegram.button(label),
+            "message": {"chat": {"id": actor, "type": "private"}}, "from": {"id": actor},
+        }})
+
+    def test_editor_workflow_persists_and_enqueues_exact_approved_version(self):
+        self.send("/start")
+        self.click("Запустить поиск")
+        self.assertEqual(self.search.queries, ["этикет"])
+        self.assertEqual(len(self.store.latest()), 2)
+        self.click("Выбрать")
+        prompt = len(self.telegram.messages)
+        self.restart()
+        self.send("Редактор подтвердил факты у издателя.", reply=prompt)
+        self.click("Telegram + сайт")
+        self.assertEqual(self.store.event(2)["version"], 1)
+        self.assertEqual(len(self.telegram.documents), 1)
+        self.click("Согласовать")
+        obsolete = self.telegram.button("Подтвердить версию")
+        self.click("Заменить текст вручную")
+        self.click("Сайт · Заголовок")
+        self.send("Заголовок редактора", reply=len(self.telegram.messages))
+        self.assertEqual(self.store.draft(2, 2).release["materials"]["website"]["title"], "Заголовок редактора")
+        self.assertEqual(len(self.illustrator.requests), 1)
+        self.click("", token=obsolete)
+        self.assertTrue("устарела" in self.telegram.messages[-1][1])
+        self.assertFalse(self.store.query("SELECT * FROM deliveries"))
+
+        self.click("Замечание к рисунку")
+        self.send("Измени перспективу.", reply=len(self.telegram.messages))
+        self.assertEqual(self.store.event(2)["version"], 3)
+        self.assertEqual(len(self.writer.requests), 1)
+        self.assertEqual(len(self.illustrator.requests), 2)
+        self.click("Согласовать")
+        self.click("Подтвердить версию")
+        self.click("Подтвердить версию")
+        deliveries = self.store.query("SELECT * FROM deliveries")
+        self.assertEqual({row["channel"] for row in deliveries}, {"telegram_main", "website"})
+        self.assertEqual({row["version"] for row in deliveries}, {3})
+        self.assertEqual({row["fingerprint"] for row in deliveries}, {self.store.draft(2, 3).fingerprint})
+        self.restart()
+        self.send("/drafts")
+        self.click("Открыть #2")
+        self.assertIn("Сайт — ожидает доставки", self.telegram.messages[-1][1])
+        self.click("История версий")
+        self.click("Версия 1")
+        self.assertEqual(self.store.event(2)["state"], "approved")
+        self.send("/draft 2 2")
+        self.assertTrue(any("Выпуск v2" in text for _, text, _, _ in self.telegram.messages))
+        self.send("/search ещё один поиск")
+        self.assertNotIn(2, [event["id"] for event in self.store.latest()])
+
+    def test_defer_returns_after_restart_for_a_new_search(self):
+        self.send("/search первая подборка", update_id=400)
+        self.click("Отложить")
+        self.restart()
+        self.send("/search первая подборка", update_id=400)
+        self.assertEqual(len(self.search.queries), 1)
+        self.assertEqual([event["id"] for event in self.store.latest()], [1])
+        self.send("/search новая подборка", update_id=401)
+        self.assertEqual([event["id"] for event in self.store.latest()], [2, 1])
+        self.click("Пропустить")
+        self.send("/search третья подборка", update_id=402)
+        self.assertEqual([event["id"] for event in self.store.latest()], [2])
+
+    def test_access_and_unmatched_reply(self):
+        self.send("/search секретная тема", actor=43)
+        self.assertEqual(self.search.queries, [])
+        self.send("/search")
+        token = self.telegram.button("Выбрать")
+        self.click("", token=token, actor=43)
+        self.assertEqual(self.telegram.answers[-1][1], "Доступ закрыт.")
+        self.click("Выбрать")
+        self.send("Это не ответ на приглашение", reply=9_999)
+        self.assertEqual(self.store.event(2)["facts"], "")
+
+    def test_next_search_prioritizes_candidates_not_yet_shown(self):
+        hits = [Candidate(f"https://example.org/{index}", str(index)) for index in range(5)]
+        first = self.store.new_batch(900, "topic", hits)
+        self.assertEqual([event["id"] for event in self.store.latest(first)], [1, 2, 3])
+        second = self.store.new_batch(901, "topic", hits)
+        self.assertEqual([event["id"] for event in self.store.latest(second)], [4, 5, 1])
+
+    def test_yandex_adapter_uses_link_and_title_from_search_response(self):
+        payload = {"rawData": base64.b64encode(
+            b"<response><results><doc><url>https://example.org/news</url>"
+            b"<title>A <hlword>news</hlword> item</title></doc></results></response>"
+        ).decode()}
+        with patch("editorial_assistant.collectors.yandex.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = json.dumps(payload).encode()
+            results = YandexSearch("test-key", "folder").collect("topic")
+        self.assertEqual(results, [Candidate("https://example.org/news", "A news item")])
+        request = opener.return_value.open.call_args.args[0]
+        self.assertIn("topic date:>=", json.loads(request.data)["query"]["queryText"])

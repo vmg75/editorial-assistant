@@ -1,0 +1,350 @@
+from concurrent.futures import ThreadPoolExecutor
+import logging
+from threading import Lock
+
+from ..collectors.base import Candidate, article_key, collect_candidates
+from ..collectors.yandex import SearchError
+from ..editorial.store import StaleAction
+from ..models.base import ModelError
+from .api import TelegramError
+
+
+LOGGER = logging.getLogger(__name__)
+FIELD_LABELS = {"title": "Заголовок", "slug": "Адрес", "summary": "Анонс", "body": "Статья", "content": "Пост"}
+HELP = (
+    "Редакционный помощник\n\n"
+    "/search [тема] — запустить поиск\n"
+    "/add https://… — добавить ссылку вручную\n"
+    "/latest — открыть текущую подборку\n"
+    "/drafts — черновики, версии и согласованные выпуски\n"
+    "/draft номер [версия] — открыть конкретный выпуск\n"
+    "/cancel — отменить ввод замечания или текста"
+)
+
+
+class EditorBot:
+    def __init__(self, telegram, store, workflow, collectors, editors, default_query):
+        self.telegram = telegram
+        self.store = store
+        self.workflow = workflow
+        self.collectors = collectors
+        self.editors = frozenset(editors)
+        self.default_query = default_query
+        self.executor = ThreadPoolExecutor(max_workers=2)
+        self.running = set()
+        self.lock = Lock()
+
+    def close(self):
+        self.executor.shutdown()
+
+    def handle(self, update):
+        callback = update.get("callback_query")
+        message = callback.get("message", {}) if callback else update.get("message", {})
+        actor = (callback or message).get("from", {}).get("id")
+        chat = message.get("chat", {})
+        if actor not in self.editors or chat.get("type") != "private" or chat.get("id") != actor:
+            if callback:
+                self.telegram.answer(callback["id"], "Доступ закрыт.")
+            return
+        try:
+            if callback:
+                self.telegram.answer(callback["id"])
+                action = self.store.action(actor, callback.get("data") or "")
+                if action is None:
+                    raise StaleAction("Кнопка недоступна. Открой /start.")
+                self._action(actor, action, update["update_id"])
+            elif message.get("text"):
+                self._message(actor, message, update["update_id"])
+        except (SearchError, ValueError, ModelError) as error:
+            self.telegram.message(actor, str(error))
+
+    def _message(self, editor, message, request_id):
+        text = message["text"].strip()
+        command, _, argument = text.partition(" ")
+        command = command.split("@", 1)[0]
+        argument = argument.strip()
+        if command in {"/start", "/help"}:
+            self._menu(editor)
+        elif command == "/search":
+            self._start_search(editor, argument or self.default_query, request_id)
+        elif command == "/add":
+            if not article_key(argument) or any(char.isspace() for char in argument):
+                raise ValueError("Пришли одну полную ссылку командой /add.")
+            batch = self.store.new_batch(request_id, "Ручной источник", [Candidate(argument)])
+            self._cards(editor, batch)
+        elif command == "/latest":
+            self._cards(editor)
+        elif command == "/drafts":
+            self._drafts(editor)
+        elif command == "/draft":
+            parts = argument.split()
+            if len(parts) not in {1, 2} or any(not part.isascii() or not part.isdecimal()
+                                               or len(part) > 18 for part in parts):
+                raise ValueError("Укажи номер выпуска и, при необходимости, версию. Например, /draft 5 2.")
+            event_id, *versions = map(int, parts)
+            self._preview(editor, self.store.event(event_id), versions[0] if versions else None)
+        elif command == "/cancel":
+            self.store.clear_reply(editor)
+            self.telegram.message(editor, "Ввод отменён.")
+        else:
+            reply_to = message.get("reply_to_message", {}).get("message_id")
+            pending = self.store.reply(editor, reply_to)
+            if pending is None:
+                self.telegram.message(editor, "Для правки ответь на приглашение бота. Доступные действия — /help.")
+                return
+            self._receive_reply(editor, reply_to, pending, text)
+
+    def _menu(self, editor):
+        self._send(editor, HELP, [
+            ("Запустить поиск", {"kind": "search"}), ("Подборка", {"kind": "latest"}),
+            ("Черновики", {"kind": "drafts"}),
+        ])
+
+    def _send(self, editor, text, options=()):
+        keyboard = self.store.buttons(editor, options) if options else None
+        self.telegram.message(editor, text, keyboard)
+
+    def _start_search(self, editor, query, request_id):
+        if len(query) > 330:
+            raise ValueError("Сократи поисковый запрос до 330 символов.")
+
+        def run():
+            prior = self.store.query("SELECT id FROM batches WHERE request_id=?", (request_id,))
+            batch = prior[0]["id"] if prior else self.store.new_batch(
+                request_id, query, collect_candidates(self.collectors, tuple(self.collectors), query),
+            )
+            self._cards(editor, batch)
+
+        self._background(editor, "search", "Ищу материалы. Результат появится в этом чате.", run)
+
+    def _background(self, editor, key, notice, action):
+        with self.lock:
+            if key in self.running:
+                self.telegram.message(editor, "Эта операция уже выполняется.")
+                return False
+            self.running.add(key)
+        try:
+            self.telegram.message(editor, notice)
+            self.executor.submit(self._run, editor, key, action)
+        except BaseException:
+            with self.lock:
+                self.running.remove(key)
+            raise
+        return True
+
+    def _run(self, editor, key, action):
+        try:
+            action()
+        except TelegramError as error:
+            LOGGER.warning("Не удалось отправить результат в Telegram (%s).", error.status)
+        except (SearchError, ModelError, ValueError) as error:
+            self._report(editor, str(error))
+        except Exception:
+            LOGGER.error("Сбой фоновой редакционной операции.")
+            self._report(editor, "Операция не завершилась. Открой /latest или /drafts и повтори действие.")
+        finally:
+            with self.lock:
+                self.running.remove(key)
+
+    def _report(self, editor, text):
+        try:
+            self.telegram.message(editor, text)
+        except TelegramError:
+            LOGGER.warning("Не удалось отправить статус операции.")
+
+    @staticmethod
+    def _option(event, label, kind, **extra):
+        return label, {"kind": kind, "event": event["id"], "stamp": event["stamp"], **extra}
+
+    def _cards(self, editor, batch=None):
+        events = self.store.latest(batch)
+        if not events:
+            self.telegram.message(editor, "В текущей подборке нет открытых карточек. /search запускает новый поиск.")
+        for event in events:
+            self._card(editor, event)
+
+    def _card(self, editor, event):
+        facts = event["facts"]
+        title = event["title"][:400]
+        status = "Справка редактора сохранена." if facts else "Источник и факты требуют проверки."
+        self._send(editor, f"#{event['id']} · {title}\n{event['url']}\n\n{status}", [
+            self._option(event, "Выбрать", "pick"),
+            self._option(event, "Уточнить факты", "facts"),
+            self._option(event, "Отложить", "deferred"),
+            self._option(event, "Пропустить", "skipped"),
+        ])
+
+    def _drafts(self, editor):
+        events = self.store.query(
+            "SELECT * FROM events WHERE state IN ('draft','approved','deferred') ORDER BY id DESC LIMIT 20"
+        )
+        if not events:
+            self.telegram.message(editor, "Черновиков и отложенных новостей пока нет.")
+        labels = {"draft": "черновик", "approved": "согласовано", "deferred": "отложено"}
+        lines = []
+        options = []
+        for event in events:
+            label = f"#{event['id']} · {event['title'][:90]} · {labels[event['state']]}"
+            lines.append(label)
+            if event["version"]:
+                options.append(self._option(event, f"Открыть #{event['id']}", "preview"))
+        self._send(editor, "\n".join(lines), options)
+
+    def _action(self, editor, action, request_id):
+        kind = action["kind"]
+        if kind == "search":
+            self._start_search(editor, self.default_query, request_id)
+            return
+        if kind in {"latest", "drafts"}:
+            (self._cards if kind == "latest" else self._drafts)(editor)
+            return
+        event = self.store.event(action["event"])
+        if kind == "preview":
+            self._preview(editor, event, action.get("version"))
+        elif kind == "history":
+            rows = self.store.query(
+                "SELECT version FROM drafts WHERE event_id=? ORDER BY version DESC LIMIT 20", (event["id"],)
+            )
+            self._send(editor, "Версии выпуска", [
+                self._option(event, f"Версия {row['version']}", "preview", version=row["version"])
+                for row in rows
+            ])
+        elif kind in {"deferred", "skipped"}:
+            self.store.decide(event["id"], action["stamp"], kind)
+            self.telegram.message(editor, "Отложено до следующей подборки." if kind == "deferred" else "Пропущено.")
+        elif kind in {"pick", "facts", "generate"}:
+            self.store.require(event, action["stamp"], {"new"})
+            if kind == "facts" or not event["facts"]:
+                self._ask(editor, self._option(event, "", "facts", choose=kind == "pick")[1],
+                          "Ответь подтверждёнными фактами из источника. Укажи дату, если она известна.")
+                if event["facts"]:
+                    self._text(editor, event["facts"])
+            elif kind == "pick":
+                self._presets(editor, event)
+            else:
+                self._generate(editor, event, action["preset"])
+        else:
+            self.store.require(event, action["stamp"], {"draft"})
+            self._draft_action(editor, event, action)
+
+    def _ask(self, editor, action, notice):
+        message_id = self.telegram.message(editor, notice, reply=True)
+        self.store.set_reply(editor, message_id, action)
+
+    def _presets(self, editor, event):
+        self._send(editor, f"#{event['id']} · Выбери площадки", [
+            self._option(event, settings["label"][:100], "generate", preset=name)
+            for name, settings in self.workflow.channels["presets"].items()
+        ])
+
+    def _generate(self, editor, event, preset):
+        def run():
+            source = {"title": event["title"], "url": event["url"], "published_at": None}
+            brief = self.workflow.analyze(source, event["facts"])
+            draft = self.workflow.prepare({
+                "schema_version": "editorial-release/v1", "event_id": str(event["id"]),
+                "source": source, "preset": preset,
+            }, f"Подтверждённые редактором факты\n{event['facts']}\n\nСправка исследователя\n{brief}")
+            self.store.save_draft(event["id"], event["stamp"], draft)
+            self._preview(editor, self.store.event(event["id"]))
+
+        self._background(editor, event["id"], "Готовлю текст и рисунок.", run)
+
+    def _text(self, editor, text):
+        for start in range(0, len(text), 1500):
+            self.telegram.message(editor, text[start:start + 1500])
+
+    def _preview(self, editor, event, version=None):
+        version = event["version"] if version is None else version
+        draft = self.store.draft(event["id"], version)
+        self.telegram.message(editor, f"#{event['id']} · Выпуск v{version}\n{draft.release['source']['url']}")
+        for channel, material in draft.release["materials"].items():
+            title = self.workflow.channels["channels"].get(channel, {}).get("label", channel)
+            self._text(editor, "\n\n".join([title, *(
+                f"{FIELD_LABELS.get(key, key)}\n{value}" for key, value in material.items()
+            )]))
+        if draft.illustration:
+            image = draft.illustration
+            extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[image.media_type]
+            self.telegram.document(editor, f"cover-v{version}.{extension}", image.media_type, image.content,
+                                   f"Иллюстрация выпуска #{event['id']} v{version}")
+        if draft.review.notes:
+            self._text(editor, f"Проверка {draft.review.verdict}\n{draft.review.notes}")
+        options = [self._option(event, "История версий", "history")]
+        if event["state"] == "draft" and event["version"] == version:
+            options += [
+                self._option(event, "Замечание к тексту", "text_menu"),
+                self._option(event, "Заменить текст вручную", "manual_menu"),
+                self._option(event, "Замечание к рисунку", "image"),
+                self._option(event, "Согласовать", "confirm", fingerprint=draft.fingerprint),
+            ]
+        status = "Предпросмотр сохранён."
+        if event["state"] == "approved" and event["version"] == version:
+            rows = self.store.query(
+                "SELECT channel,state FROM deliveries WHERE event_id=? AND version=? ORDER BY channel",
+                (event["id"], version),
+            )
+            labels = self.workflow.channels["channels"]
+            statuses = {"pending": "ожидает доставки"}
+            lines = ["Согласовано."]
+            for row in rows:
+                channel = labels.get(row["channel"], {}).get("label", row["channel"])
+                lines.append(f"{channel} — {statuses.get(row['state'], row['state'])}")
+            status = "\n".join(lines)
+        self._send(editor, status, options)
+
+    def _draft_action(self, editor, event, action):
+        kind = action["kind"]
+        if kind in {"confirm", "approve"}:
+            with self.lock:
+                if event["id"] in self.running:
+                    raise ValueError("Сначала дождись результата правки и посмотри новую версию.")
+        draft = self.store.draft(event["id"], event["version"])
+        if kind in {"text_menu", "manual_menu"}:
+            options = []
+            for channel, material in draft.release["materials"].items():
+                title = self.workflow.channels["channels"].get(channel, {}).get("label", channel)
+                if kind == "text_menu":
+                    options.append(self._option(event, title[:90], "text", channel=channel))
+                else:
+                    options.extend(self._option(event, f"{title[:55]} · {FIELD_LABELS.get(field, field)}",
+                                                "manual", channel=channel, field=field) for field in material)
+            self._send(editor, "Что изменить?", options)
+        elif kind in {"text", "manual", "image"}:
+            self._ask(editor, action, "Ответь новым текстом поля." if kind == "manual" else "Ответь замечанием к этой версии.")
+        elif kind == "confirm":
+            detail = "\nПроверяющий оставил замечания." if draft.review.verdict == "REVISE" else ""
+            self._send(editor, f"Согласовать выпуск #{event['id']} v{event['version']}?{detail}", [
+                self._option(event, "Подтвердить версию", "approve", fingerprint=action["fingerprint"]),
+                self._option(event, "Назад к выпуску", "preview"),
+            ])
+        elif kind == "approve":
+            self.store.approve(event["id"], event["stamp"], action["fingerprint"], editor)
+            self.telegram.message(editor, "Версия согласована. Для каждой площадки создана запись на доставку.")
+
+    def _receive_reply(self, editor, message_id, action, text):
+        event = self.store.event(action["event"])
+        kind = action["kind"]
+        if not text or len(text) > 10_000:
+            raise ValueError("Пришли непустой текст до 10 000 символов.")
+        self.store.require(event, action["stamp"], {"new"} if kind == "facts" else {"draft"})
+        if kind == "facts":
+            self.store.put_facts(event["id"], event["stamp"], text)
+            self.store.clear_reply(editor, message_id)
+            updated = self.store.event(event["id"])
+            (self._presets if action.get("choose") else self._card)(editor, updated)
+            return
+
+        def run():
+            draft = self.store.draft(event["id"], event["version"])
+            if kind == "manual":
+                revised = self.workflow.replace_text(draft, action["channel"], action["field"], text)
+            elif kind == "text":
+                revised = self.workflow.revise(draft, text_comments={action["channel"]: text})
+            else:
+                revised = self.workflow.revise(draft, image_comment=text)
+            self.store.save_draft(event["id"], event["stamp"], revised)
+            self.store.clear_reply(editor, message_id)
+            self._preview(editor, self.store.event(event["id"]))
+
+        self._background(editor, event["id"], "Готовлю новую версию.", run)

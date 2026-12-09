@@ -1,0 +1,20 @@
+[Unit]
+Description=Editorial Assistant Telegram bot
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/editorial-assistant/.env
+
+[Service]
+Type=exec
+User=codex
+WorkingDirectory=/opt/editorial-assistant/current
+StateDirectory=editorial-assistant
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -Bu -m editorial_assistant.telegram --database /var/lib/editorial-assistant/editorial.sqlite3 --models /var/lib/editorial-assistant/config/models.json --channels /var/lib/editorial-assistant/config/channels.json --editorial /var/lib/editorial-assistant/config/editorial --env-file /var/lib/editorial-assistant/.env
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

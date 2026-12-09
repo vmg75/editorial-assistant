@@ -1,0 +1,10 @@
+{
+  "channels": {
+    "telegram_main": {"type": "telegram", "label": "Telegram"},
+    "website": {"type": "site", "label": "Сайт"}
+  },
+  "presets": {
+    "telegram": {"label": "Telegram", "channels": ["telegram_main"]},
+    "telegram_and_site": {"label": "Telegram + сайт", "channels": ["telegram_main", "website"]}
+  }
+}

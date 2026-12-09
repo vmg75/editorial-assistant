@@ -1,0 +1,79 @@
+import json
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, build_opener
+from uuid import uuid4
+
+from ..models.api import NoRedirect
+
+
+class TelegramError(RuntimeError):
+    def __init__(self, status=0, delay=0):
+        self.status = status
+        self.delay = delay
+        super().__init__(f"Ошибка Telegram API ({status or 'сеть'}).")
+
+
+class Telegram:
+    def __init__(self, token):
+        self.url = "https://api.telegram.org/bot" + token
+
+    def call(self, method, payload, *, timeout=15, attachment=None):
+        content_type = "application/json"
+        if attachment is None:
+            body = json.dumps(payload).encode()
+        else:
+            filename, mime, content = attachment
+            boundary = uuid4().hex
+            form = [
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+                for key, value in payload.items()
+            ]
+            form.append(
+                (f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
+                 f'filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n').encode()
+            )
+            body = b"".join([*form, content, f"\r\n--{boundary}--\r\n".encode()])
+            content_type = f"multipart/form-data; boundary={boundary}"
+        request = Request(
+            f"{self.url}/{method}", data=body, headers={"Content-Type": content_type}
+        )
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+                result = json.load(response)
+        except HTTPError as error:
+            status = error.code
+            try:
+                delay = json.load(error).get("parameters", {}).get("retry_after", 0)
+            except (ValueError, OSError):
+                delay = 0
+            finally:
+                error.close()
+            raise TelegramError(status, delay) from None
+        except (URLError, TimeoutError, OSError, ValueError):
+            raise TelegramError() from None
+        if not result.get("ok"):
+            raise TelegramError(result.get("error_code", 0), result.get("parameters", {}).get("retry_after", 0))
+        return result["result"]
+
+    def updates(self, offset):
+        return self.call(
+            "getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
+            timeout=35,
+        )
+
+    def answer(self, callback_id, text=""):
+        self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
+
+    def message(self, chat, text, keyboard=None, *, reply=False):
+        payload = {
+            "chat_id": chat, "text": text, "link_preview_options": {"is_disabled": True},
+        }
+        if reply:
+            payload["reply_markup"] = {"force_reply": True}
+        elif keyboard:
+            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        return self.call("sendMessage", payload)["message_id"]
+
+    def document(self, chat, filename, mime, data, caption):
+        # A document preserves the exact image bytes considered at approval.
+        self.call("sendDocument", {"chat_id": chat, "caption": caption}, attachment=(filename, mime, data))

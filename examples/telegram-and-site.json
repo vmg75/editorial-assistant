@@ -1,0 +1,22 @@
+{
+  "schema_version": "editorial-release/v1",
+  "event_id": "demo-table-greeting",
+  "revision": 1,
+  "source": {
+    "title": "Учебный пример",
+    "url": "https://example.org/etiquette",
+    "published_at": null
+  },
+  "preset": "telegram_and_site",
+  "materials": {
+    "telegram_main": {
+      "content": "Если пришли к столу позже остальных, достаточно коротко поздороваться и занять своё место."
+    },
+    "website": {
+      "slug": "demo-table-greeting",
+      "title": "Как поздороваться, если пришли позже",
+      "summary": "Короткого приветствия обычно достаточно.",
+      "body": "Остановись рядом со своим местом, поздоровайся и дождись паузы, чтобы присоединиться к разговору."
+    }
+  }
+}

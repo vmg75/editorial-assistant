@@ -1,0 +1,221 @@
+from contextlib import closing, contextmanager
+import json
+from pathlib import Path
+import sqlite3
+
+from ..collectors.base import Candidate, article_key
+from ..models.base import Illustration
+from .agents import Review
+from .orchestrator import Draft
+
+
+class StaleAction(ValueError):
+    pass
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS batches (
+    id INTEGER PRIMARY KEY, request_id INTEGER UNIQUE, query TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, url_key TEXT UNIQUE NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'new', stamp INTEGER NOT NULL DEFAULT 0,
+    offered_in INTEGER REFERENCES batches(id), eligible_from INTEGER, facts TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS batch_events (
+    batch_id INTEGER REFERENCES batches(id), event_id INTEGER REFERENCES events(id),
+    position INTEGER NOT NULL, PRIMARY KEY(batch_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    event_id INTEGER REFERENCES events(id), version INTEGER, release TEXT NOT NULL, brief TEXT NOT NULL,
+    image BLOB, review TEXT NOT NULL, parent INTEGER, feedback TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    PRIMARY KEY(event_id, version)
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    event_id INTEGER, version INTEGER, channel TEXT, fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', approved_by INTEGER NOT NULL,
+    approved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(event_id, version, channel),
+    FOREIGN KEY(event_id, version) REFERENCES drafts(event_id, version)
+);
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, editor INTEGER NOT NULL, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replies (
+    editor INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, payload TEXT NOT NULL
+);
+"""
+
+
+class EditorialStore:
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    @contextmanager
+    def transaction(self):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def query(self, sql, params=()):
+        with closing(self._connect()) as db:
+            return db.execute(sql, params).fetchall()
+
+    def event(self, event_id):
+        rows = self.query("SELECT * FROM events WHERE id=?", (event_id,))
+        if not rows:
+            raise StaleAction("Новость не найдена.")
+        return rows[0]
+
+    @staticmethod
+    def require(event, stamp, states):
+        if event is None or event["stamp"] != stamp or event["state"] not in states:
+            raise StaleAction("Кнопка устарела. Открой /latest или /drafts.")
+
+    def latest(self, batch_id=None):
+        if batch_id is None:
+            batch_id = self.query("SELECT max(id) AS id FROM batches")[0]["id"]
+        return self.query(
+            """SELECT events.* FROM batch_events JOIN events ON event_id=events.id
+               WHERE batch_id=? AND state='new' AND offered_in=batch_id ORDER BY position""", (batch_id,)
+        )
+
+    def new_batch(self, request_id, query, candidates: list[Candidate]):
+        with self.transaction() as db:
+            existing = db.execute("SELECT id FROM batches WHERE request_id=?", (request_id,)).fetchone()
+            if existing:
+                return existing["id"]
+            batch = db.execute(
+                "INSERT INTO batches(request_id, query) VALUES (?, ?)", (request_id, query)
+            ).lastrowid
+            deferred = db.execute(
+                "SELECT id FROM events WHERE state='deferred' AND eligible_from<=? ORDER BY eligible_from, id LIMIT 3",
+                (batch,),
+            )
+            selected = [row["id"] for row in deferred]
+            available = {}
+            for candidate in candidates:
+                key = article_key(candidate.url)
+                if key is None:
+                    continue
+                db.execute(
+                    "INSERT OR IGNORE INTO events(url_key,url,title) VALUES (?,?,?)",
+                    (key, candidate.url, candidate.title.strip() or key),
+                )
+                event = db.execute(
+                    "SELECT id,state,offered_in FROM events WHERE url_key=?", (key,)
+                ).fetchone()
+                if event["state"] == "new":
+                    available[event["id"]] = event["offered_in"] is not None
+            selected.extend(sorted(available, key=available.get)[:3 - len(selected)])
+            for place, event_id in enumerate(selected):
+                db.execute(
+                    "UPDATE events SET state='new',offered_in=?,stamp=stamp+1 WHERE id=?",
+                    (batch, event_id),
+                )
+                db.execute("INSERT INTO batch_events VALUES (?,?,?)", (batch, event_id, place))
+            return batch
+
+    def decide(self, event_id, stamp, decision):
+        with self.transaction() as db:
+            event = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+            self.require(event, stamp, {"new"})
+            next_batch = db.execute("SELECT coalesce(max(id),0)+1 FROM batches").fetchone()[0]
+            db.execute(
+                "UPDATE events SET state=?,eligible_from=?,stamp=stamp+1 WHERE id=?",
+                (decision, next_batch if decision == "deferred" else None, event_id),
+            )
+
+    def put_facts(self, event_id, stamp, facts):
+        with self.transaction() as db:
+            event = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+            self.require(event, stamp, {"new"})
+            db.execute("UPDATE events SET facts=?,stamp=stamp+1 WHERE id=?", (facts, event_id))
+
+    def save_draft(self, event_id, stamp, draft):
+        version = draft.release["revision"]
+        with self.transaction() as db:
+            event = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+            self.require(event, stamp, {"new", "draft"})
+            if version != event["version"] + 1:
+                raise StaleAction("У черновика уже другая версия.")
+            db.execute(
+                """INSERT INTO drafts VALUES (?,?,?,?,?,?,?,?,?)""",
+                (event_id, version, draft.release_json, draft.brief,
+                 draft.illustration.content if draft.illustration else None,
+                 json.dumps([draft.review.verdict, draft.review.notes]),
+                 draft.parent_revision, draft.feedback_json, draft.fingerprint),
+            )
+            db.execute("UPDATE events SET state='draft',version=?,stamp=stamp+1 WHERE id=?", (version, event_id))
+
+    def draft(self, event_id, version):
+        rows = self.query("SELECT * FROM drafts WHERE event_id=? AND version=?", (event_id, version))
+        if not rows:
+            raise StaleAction("Версия не найдена.")
+        row = rows[0]
+        return Draft(
+            row["release"], row["brief"], Illustration(row["image"]) if row["image"] else None,
+            Review(*json.loads(row["review"])), row["parent"], row["feedback"],
+        )
+
+    def approve(self, event_id, stamp, fingerprint, editor):
+        with self.transaction() as db:
+            event = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+            self.require(event, stamp, {"draft"})
+            draft = db.execute(
+                "SELECT * FROM drafts WHERE event_id=? AND version=?", (event_id, event["version"])
+            ).fetchone()
+            if draft["fingerprint"] != fingerprint:
+                raise StaleAction("Сначала посмотри актуальный предпросмотр.")
+            db.executemany(
+                """INSERT INTO deliveries(event_id,version,channel,fingerprint,approved_by)
+                   VALUES (?,?,?,?,?)""",
+                [(event_id, event["version"], channel, fingerprint, editor)
+                 for channel in json.loads(draft["release"])["materials"]],
+            )
+            db.execute("UPDATE events SET state='approved',stamp=stamp+1 WHERE id=?", (event_id,))
+
+    def buttons(self, editor, options):
+        with self.transaction() as db:
+            return [
+                [{"text": label, "callback_data": str(db.execute(
+                    "INSERT INTO actions(editor,payload) VALUES (?,?)", (editor, json.dumps(payload))
+                ).lastrowid)}]
+                for label, payload in options
+            ]
+
+    def action(self, editor, token):
+        if not token.isascii() or not token.isdecimal() or len(token) > 19:
+            return None
+        result = self.query("SELECT payload FROM actions WHERE editor=? AND id=?", (editor, token))
+        return json.loads(result[0]["payload"]) if result else None
+
+    def set_reply(self, editor, message_id, payload):
+        with self.transaction() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO replies VALUES (?,?,?)", (editor, message_id, json.dumps(payload))
+            )
+
+    def reply(self, editor, message_id):
+        rows = self.query(
+            "SELECT payload FROM replies WHERE editor=? AND message_id=?", (editor, message_id)
+        )
+        return json.loads(rows[0]["payload"]) if rows else None
+
+    def clear_reply(self, editor, message_id=None):
+        with self.transaction() as db:
+            db.execute(
+                "DELETE FROM replies WHERE editor=? AND (? IS NULL OR message_id=?)",
+                (editor, message_id, message_id),
+            )
