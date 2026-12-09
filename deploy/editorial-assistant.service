@@ -12,6 +12,8 @@ StateDirectory=editorial-assistant
 StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
+Environment=EDITORIAL_LLM_SOCKS_PROXY=socks5h://127.0.0.1:1080
+Environment=EDITORIAL_TELEGRAM_SOCKS_PROXY=socks5h://127.0.0.1:1080
 ExecStart=/usr/bin/python3 -Bu -m editorial_assistant.telegram --database /var/lib/editorial-assistant/editorial.sqlite3 --models /var/lib/editorial-assistant/config/models.json --channels /var/lib/editorial-assistant/config/channels.json --editorial /var/lib/editorial-assistant/config/editorial --env-file /var/lib/editorial-assistant/.env
 Restart=on-failure
 RestartSec=5s

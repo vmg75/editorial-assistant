@@ -1,9 +1,10 @@
 import json
+import os
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
+from urllib.request import Request
 from uuid import uuid4
 
-from ..models.api import NoRedirect
+from ..models.api import api_opener
 
 
 class TelegramError(RuntimeError):
@@ -38,7 +39,8 @@ class Telegram:
             f"{self.url}/{method}", data=body, headers={"Content-Type": content_type}
         )
         try:
-            with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            proxy = os.environ.get("EDITORIAL_TELEGRAM_SOCKS_PROXY", "")
+            with api_opener(proxy).open(request, timeout=timeout) as response:
                 result = json.load(response)
         except HTTPError as error:
             status = error.code
