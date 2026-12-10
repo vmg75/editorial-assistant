@@ -3,6 +3,7 @@ import logging
 from threading import Event, Lock, Thread
 
 from ..collectors.base import Candidate, article_key, collect_candidates
+from ..collectors.article import ArticleLoader, ArticleUnavailable
 from ..collectors.yandex import SearchError
 from ..editorial.news import NEWS_LABELS, describe_card
 from ..editorial.store import StaleAction
@@ -27,7 +28,7 @@ HELP = (
 
 
 class EditorBot:
-    def __init__(self, telegram, store, workflow, collectors, editors, default_query, *, international_news=None):
+    def __init__(self, telegram, store, workflow, collectors, editors, default_query, *, international_news=None, article_loader=None):
         self.telegram = telegram
         self.store = store
         self.workflow = workflow
@@ -35,6 +36,7 @@ class EditorBot:
         self.editors = frozenset(editors)
         self.default_query = default_query
         self.international_news = international_news
+        self.article_loader = article_loader or ArticleLoader()
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.running = set()
         self.lock = Lock()
@@ -282,12 +284,17 @@ class EditorBot:
         def run():
             card = self.store.news_card(event["id"])
             source = {"title": event["title"], "url": card.url if card else event["url"], "published_at": None}
-            excerpt = event["facts"] or (card.summary if card else event["title"])
+            try:
+                excerpt = self.article_loader.load(source["url"])
+            except ArticleUnavailable:
+                if not event["facts"]:
+                    raise
+                excerpt = event["facts"]
             brief = self.workflow.analyze(source, excerpt)
             draft = self.workflow.prepare({
                 "schema_version": "editorial-release/v1", "event_id": str(event["id"]),
                 "source": source, "preset": preset,
-            }, f"{'Подтверждённые редактором факты' if event['facts'] else 'Непроверенные сведения из карточки — проверь по источнику'}\n{excerpt}\n\nСправка исследователя\n{brief}")
+            }, f"Материал источника\n{excerpt}\n\nДополнение редактора\n{event['facts']}\n\nСправка исследователя\n{brief}")
             self.store.save_draft(event["id"], event["stamp"], draft)
             self._preview(editor, self.store.event(event["id"]))
 

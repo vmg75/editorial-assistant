@@ -68,6 +68,11 @@ class SearchFixture:
         ]
 
 
+class ArticleFixture:
+    def load(self, url):
+        return "Проверочный текст источника о событии."
+
+
 class BotTest(unittest.TestCase):
     def test_runtime_settings_are_literal_and_exported_values_win(self):
         fixture = self.path.parent / "test-settings.txt"
@@ -104,7 +109,7 @@ class BotTest(unittest.TestCase):
 
     def restart(self):
         self.store = EditorialStore(self.path)
-        self.bot = EditorBot(self.telegram, self.store, self.workflow, {"fixture": self.search}, [42], "этикет")
+        self.bot = EditorBot(self.telegram, self.store, self.workflow, {"fixture": self.search}, [42], "этикет", article_loader=ArticleFixture())
         self.bot.close()
         self.bot.executor = ImmediateExecutor()
 
