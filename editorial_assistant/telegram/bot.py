@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import logging
-from threading import Lock
+from threading import Event, Lock, Thread
 
 from ..collectors.base import Candidate, article_key, collect_candidates
 from ..collectors.yandex import SearchError
@@ -15,6 +15,9 @@ FIELD_LABELS = {"title": "Заголовок", "slug": "Адрес", "summary": 
 HELP = (
     "Редакционный помощник\n\n"
     "/search [тема] — запустить поиск\n"
+    "/news [тема] — зарубежные новости\n"
+    "/experts [тема] — посты экспертов\n"
+    "/popular [тема] — широко освещаемые события\n"
     "/add https://… — добавить ссылку вручную\n"
     "/latest — открыть текущую подборку\n"
     "/drafts — черновики, версии и согласованные выпуски\n"
@@ -99,11 +102,7 @@ class EditorBot:
             self._receive_reply(editor, reply_to, pending, text)
 
     def _menu(self, editor):
-        help_text = HELP
-        if self.international_news:
-            help_text += ("\n\n/news тема — зарубежные новости\n/experts тема — посты экспертов"
-                          "\n/popular тема — широко освещаемые события")
-        self._send(editor, help_text, [
+        self._send(editor, HELP, [
             ("Запустить поиск", {"kind": "search"}), ("Подборка", {"kind": "latest"}),
             ("Черновики", {"kind": "drafts"}),
         ])
@@ -160,6 +159,17 @@ class EditorBot:
         return True
 
     def _run(self, editor, key, action):
+        stopped = Event()
+        def show_typing():
+            while not stopped.is_set():
+                try:
+                    self.telegram.typing(editor)
+                except (TelegramError, OSError):
+                    LOGGER.warning("Не удалось показать индикатор работы.")
+                if stopped.wait(4):
+                    break
+        indicator = Thread(target=show_typing, daemon=True)
+        indicator.start()
         try:
             action()
         except TelegramError as error:
@@ -170,6 +180,8 @@ class EditorBot:
             LOGGER.error("Сбой фоновой редакционной операции.")
             self._report(editor, "Операция не завершилась. Открой /latest или /drafts и повтори действие.")
         finally:
+            stopped.set()
+            indicator.join(timeout=1)
             with self.lock:
                 self.running.remove(key)
 
@@ -243,7 +255,7 @@ class EditorBot:
             self.telegram.message(editor, "Отложено до следующей подборки." if kind == "deferred" else "Пропущено.")
         elif kind in {"pick", "facts", "generate"}:
             self.store.require(event, action["stamp"], {"new"})
-            if kind == "facts" or not event["facts"]:
+            if kind == "facts":
                 self._ask(editor, self._option(event, "", "facts", choose=kind == "pick")[1],
                           "Ответь подтверждёнными фактами из источника. Укажи дату, если она известна.")
                 if event["facts"]:
@@ -270,11 +282,12 @@ class EditorBot:
         def run():
             card = self.store.news_card(event["id"])
             source = {"title": event["title"], "url": card.url if card else event["url"], "published_at": None}
-            brief = self.workflow.analyze(source, event["facts"])
+            excerpt = event["facts"] or (card.summary if card else event["title"])
+            brief = self.workflow.analyze(source, excerpt)
             draft = self.workflow.prepare({
                 "schema_version": "editorial-release/v1", "event_id": str(event["id"]),
                 "source": source, "preset": preset,
-            }, f"Подтверждённые редактором факты\n{event['facts']}\n\nСправка исследователя\n{brief}")
+            }, f"{'Подтверждённые редактором факты' if event['facts'] else 'Непроверенные сведения из карточки — проверь по источнику'}\n{excerpt}\n\nСправка исследователя\n{brief}")
             self.store.save_draft(event["id"], event["stamp"], draft)
             self._preview(editor, self.store.event(event["id"]))
 

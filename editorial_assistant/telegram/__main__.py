@@ -108,6 +108,10 @@ def main():
         except ValueError:
             raise ValueError("EDITORIAL_EDITOR_IDS должен содержать Telegram ID через запятую.") from None
         telegram = Telegram(os.environ["EDITORIAL_BOT_TOKEN"])
+        try:
+            telegram.set_commands()
+        except TelegramError as error:
+            LOGGER.warning("Не удалось обновить список команд Telegram (%s).", error.status)
         expected_id = os.environ.get("EDITORIAL_BOT_ID", "")
         if expected_id:
             if not expected_id.isascii() or not expected_id.isdecimal() or int(expected_id) <= 0:

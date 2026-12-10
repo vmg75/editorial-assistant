@@ -43,6 +43,9 @@ class FakeTelegram:
     def answer(self, callback_id, text=""):
         self.answers.append((callback_id, text))
 
+    def typing(self, chat):
+        pass
+
     def button(self, name):
         for _, _, keyboard, _ in reversed(self.messages):
             for row in keyboard or []:
@@ -125,9 +128,8 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.search.queries, ["этикет"])
         self.assertEqual(len(self.store.latest()), 2)
         self.click("Выбрать")
-        prompt = len(self.telegram.messages)
         self.restart()
-        self.send("Редактор подтвердил факты у издателя.", reply=prompt)
+        self.click("Выбрать")
         self.click("Telegram + сайт")
         self.assertEqual(self.store.event(2)["version"], 1)
         self.assertEqual(len(self.telegram.documents), 1)

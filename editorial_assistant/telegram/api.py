@@ -66,6 +66,19 @@ class Telegram:
     def answer(self, callback_id, text=""):
         self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
 
+    def typing(self, chat):
+        self.call("sendChatAction", {"chat_id": chat, "action": "typing"})
+
+    def set_commands(self):
+        commands = [("start", "Открыть меню"), ("help", "Все команды"),
+                    ("search", "Поиск по теме"), ("news", "Зарубежные новости"),
+                    ("experts", "Посты экспертов"), ("popular", "Обсуждаемые события"),
+                    ("add", "Добавить ссылку"), ("latest", "Текущая подборка"),
+                    ("drafts", "Черновики и согласованные выпуски"),
+                    ("draft", "Открыть выпуск"), ("cancel", "Отменить ввод")]
+        self.call("setMyCommands", {"commands": [{"command": name, "description": description}
+                                                   for name, description in commands]})
+
     def message(self, chat, text, keyboard=None, *, reply=False):
         payload = {
             "chat_id": chat, "text": text, "link_preview_options": {"is_disabled": True},
