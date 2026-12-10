@@ -1,10 +1,10 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request
 
-from .base import Candidate
+from .base import Candidate, NewsArticle
 from .yandex import SearchError
 from ..models.api import api_opener
 
@@ -25,6 +25,42 @@ class SerpApiSearch:
             "tbs": f"cdr:1,cd_min:{since:%m/%d/%Y},cd_max:{today:%m/%d/%Y}",
             "num": 20,
         }
+        items = self._results(parameters, "organic_results")
+        return [Candidate(item["link"], item.get("title", "")) for item in items
+                if isinstance(item.get("link"), str) and isinstance(item.get("title", ""), str)]
+
+    def news(self, query: str, language: str, country: str, days: int) -> list[NewsArticle]:
+        items = self._results({
+            "engine": "google_news", "q": f"{query} when:{days}d", "api_key": self.api_key,
+            "hl": language, "gl": country,
+        }, "news_results")
+        limit = date.today() - timedelta(days=days)
+        articles = []
+        for item in items:
+            entries = [item, item.get("highlight")]
+            stories = item.get("stories")
+            if isinstance(stories, list):
+                entries.extend(stories)
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                url, title = entry.get("link"), entry.get("title")
+                source = entry.get("source")
+                source = source.get("name") if isinstance(source, dict) else source
+                if not all(isinstance(value, str) and value.strip() for value in (url, title, source)):
+                    continue
+                try:
+                    published = datetime.fromisoformat(entry.get("iso_date", "").replace("Z", "+00:00")).date()
+                except (AttributeError, ValueError):
+                    continue
+                if limit <= published <= date.today():
+                    excerpt = entry.get("snippet", "")
+                    articles.append(NewsArticle(url, title[:320], source[:120], published.isoformat(),
+                                                excerpt[:600] if isinstance(excerpt, str) else ""))
+        # Keep the strongest results from each language before the combined search.
+        return articles[:20]
+
+    def _results(self, parameters, field):
         request = Request("https://serpapi.com/search.json?" + urlencode(parameters))
         try:
             with api_opener(self.proxy).open(request, timeout=30) as response:
@@ -32,14 +68,15 @@ class SerpApiSearch:
             if len(body) > 2_000_000:
                 raise SearchError("Ответ SerpApi слишком большой.")
             result = json.loads(body)
+            if (field == "news_results" and isinstance(result, dict)
+                    and result.get("error") == "Google News hasn't returned any results for this query."):
+                return []
             if not isinstance(result, dict) or result.get("error"):
                 raise SearchError("SerpApi не выполнил поиск. Проверь доступ и лимит запросов.")
-            items = result.get("organic_results", [])
+            items = result.get(field, [])
             if not isinstance(items, list):
                 raise ValueError
-            return [Candidate(item["link"], item.get("title", "")) for item in items
-                    if isinstance(item, dict) and isinstance(item.get("link"), str)
-                    and isinstance(item.get("title", ""), str)]
+            return [item for item in items if isinstance(item, dict)]
         except HTTPError as error:
             raise SearchError(f"SerpApi вернул HTTP {error.code}.") from None
         except (URLError, TimeoutError, OSError, TypeError, ValueError):

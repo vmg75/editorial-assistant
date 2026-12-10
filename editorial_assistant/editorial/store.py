@@ -1,9 +1,10 @@
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 import json
 from pathlib import Path
 import sqlite3
 
-from ..collectors.base import Candidate, article_key
+from ..collectors.base import Candidate, NewsCard, article_key
 from ..models.base import Illustration
 from .agents import Review
 from .orchestrator import Draft
@@ -26,6 +27,12 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS batch_events (
     batch_id INTEGER REFERENCES batches(id), event_id INTEGER REFERENCES events(id),
     position INTEGER NOT NULL, PRIMARY KEY(batch_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS news_cards (
+    event_id INTEGER PRIMARY KEY REFERENCES events(id), payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS news_sources (
+    url_key TEXT PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id)
 );
 CREATE TABLE IF NOT EXISTS drafts (
     event_id INTEGER REFERENCES events(id), version INTEGER, release TEXT NOT NULL, brief TEXT NOT NULL,
@@ -91,7 +98,20 @@ class EditorialStore:
                WHERE batch_id=? AND state='new' AND offered_in=batch_id ORDER BY position""", (batch_id,)
         )
 
-    def new_batch(self, request_id, query, candidates: list[Candidate]):
+    def news_card(self, event_id):
+        rows = self.query("SELECT payload FROM news_cards WHERE event_id=?", (event_id,))
+        return NewsCard(**json.loads(rows[0]["payload"])) if rows else None
+
+    def news_archive(self):
+        rows = self.query(
+            """SELECT events.url, events.title, news_cards.payload FROM events
+               LEFT JOIN news_cards ON news_cards.event_id=events.id
+               WHERE events.state='approved' ORDER BY events.id DESC LIMIT 100"""
+        )
+        return [{"title": row["title"], "urls": json.loads(row["payload"])["related"]
+                 if row["payload"] else [row["url"]]} for row in rows]
+
+    def new_batch(self, request_id, query, candidates: list[Candidate], *, international=False):
         with self.transaction() as db:
             existing = db.execute("SELECT id FROM batches WHERE request_id=?", (request_id,)).fetchone()
             if existing:
@@ -100,14 +120,22 @@ class EditorialStore:
                 "INSERT INTO batches(request_id, query) VALUES (?, ?)", (request_id, query)
             ).lastrowid
             deferred = db.execute(
-                "SELECT id FROM events WHERE state='deferred' AND eligible_from<=? ORDER BY eligible_from, id LIMIT 3",
-                (batch,),
-            )
+                """SELECT id FROM events WHERE state='deferred' AND eligible_from<=?
+                   AND NOT EXISTS (SELECT 1 FROM news_cards WHERE event_id=events.id)
+                   ORDER BY eligible_from, id LIMIT 3""", (batch,),
+            ) if not international else ()
             selected = [row["id"] for row in deferred]
             available = {}
             for candidate in candidates:
                 key = article_key(candidate.url)
                 if key is None:
+                    continue
+                if isinstance(candidate, NewsCard):
+                    event = self._save_news_card(db, candidate, key)
+                    if event["state"] == "deferred" and event["eligible_from"] <= batch:
+                        available[event["id"]] = -1
+                    elif event["state"] == "new":
+                        available.setdefault(event["id"], int(event["offered_in"] is not None))
                     continue
                 db.execute(
                     "INSERT OR IGNORE INTO events(url_key,url,title) VALUES (?,?,?)",
@@ -126,6 +154,27 @@ class EditorialStore:
                 )
                 db.execute("INSERT INTO batch_events VALUES (?,?,?)", (batch, event_id, place))
             return batch
+
+    @staticmethod
+    def _save_news_card(db, card, key):
+        aliases = tuple(dict.fromkeys(article_key(url) for url in (card.url, *card.related)))
+        placeholders = ",".join("?" for _ in aliases)
+        event = db.execute(
+            f"""SELECT * FROM events WHERE url_key IN ({placeholders}) OR id IN (
+                    SELECT event_id FROM news_sources WHERE url_key IN ({placeholders})
+                ) ORDER BY state IN ('approved','skipped','draft') DESC, id LIMIT 1""", aliases + aliases,
+        ).fetchone()
+        if event is None:
+            event_id = db.execute("INSERT INTO events(url_key,url,title) VALUES (?,?,?)",
+                                  (key, card.url, card.title)).lastrowid
+            event = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        if event["state"] in {"new", "deferred"}:
+            db.execute("UPDATE events SET title=? WHERE id=?", (card.title, event["id"]))
+            db.execute("INSERT OR REPLACE INTO news_cards VALUES (?,?)",
+                       (event["id"], json.dumps(asdict(card), ensure_ascii=False)))
+        db.executemany("INSERT OR IGNORE INTO news_sources VALUES (?,?)",
+                       [(alias, event["id"]) for alias in aliases if alias])
+        return event
 
     def decide(self, event_id, stamp, decision):
         with self.transaction() as db:

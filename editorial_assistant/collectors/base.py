@@ -10,6 +10,25 @@ class Candidate:
     title: str = ""
 
 
+@dataclass(frozen=True)
+class NewsArticle(Candidate):
+    source: str = ""
+    published_on: str = ""
+    excerpt: str = ""
+
+
+@dataclass(frozen=True)
+class NewsCard(Candidate):
+    summary: str = ""
+    angle: str = ""
+    published_on: str = ""
+    source: str = ""
+    sources: tuple[str, ...] = ()
+    related: tuple[str, ...] = ()
+    russian_mentions: tuple[str, ...] = ()
+    checked_on: str = ""
+
+
 class Collector(Protocol):
     def collect(self, query: str) -> Iterable[Candidate]: ...
 

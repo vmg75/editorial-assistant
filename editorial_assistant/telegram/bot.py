@@ -4,6 +4,7 @@ from threading import Lock
 
 from ..collectors.base import Candidate, article_key, collect_candidates
 from ..collectors.yandex import SearchError
+from ..editorial.news import NEWS_LABELS, describe_card
 from ..editorial.store import StaleAction
 from ..models.base import ModelError
 from .api import TelegramError
@@ -23,13 +24,14 @@ HELP = (
 
 
 class EditorBot:
-    def __init__(self, telegram, store, workflow, collectors, editors, default_query):
+    def __init__(self, telegram, store, workflow, collectors, editors, default_query, *, international_news=None):
         self.telegram = telegram
         self.store = store
         self.workflow = workflow
         self.collectors = collectors
         self.editors = frozenset(editors)
         self.default_query = default_query
+        self.international_news = international_news
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.running = set()
         self.lock = Lock()
@@ -67,6 +69,8 @@ class EditorBot:
             self._menu(editor)
         elif command == "/search":
             self._start_search(editor, argument or self.default_query, request_id)
+        elif command in {"/news", "/experts", "/popular"}:
+            self._start_news(editor, argument or self.default_query, command[1:], request_id)
         elif command == "/add":
             if not article_key(argument) or any(char.isspace() for char in argument):
                 raise ValueError("Пришли одну полную ссылку командой /add.")
@@ -95,7 +99,11 @@ class EditorBot:
             self._receive_reply(editor, reply_to, pending, text)
 
     def _menu(self, editor):
-        self._send(editor, HELP, [
+        help_text = HELP
+        if self.international_news:
+            help_text += ("\n\n/news тема — зарубежные новости\n/experts тема — посты экспертов"
+                          "\n/popular тема — широко освещаемые события")
+        self._send(editor, help_text, [
             ("Запустить поиск", {"kind": "search"}), ("Подборка", {"kind": "latest"}),
             ("Черновики", {"kind": "drafts"}),
         ])
@@ -116,6 +124,25 @@ class EditorBot:
             self._cards(editor, batch)
 
         self._background(editor, "search", "Ищу материалы. Результат появится в этом чате.", run)
+
+    def _start_news(self, editor, topic, mode, request_id):
+        if not self.international_news:
+            raise SearchError("Для проверки российских упоминаний нужны настройки Яндекс Search API.")
+        if len(topic) > 330:
+            raise ValueError("Сократи тему до 330 символов.")
+
+        def run():
+            prior = self.store.query("SELECT id FROM batches WHERE request_id=?", (request_id,))
+            if prior:
+                self._cards(editor, prior[0]["id"])
+                return
+            result = self.international_news.collect(topic, mode, self.store.news_archive())
+            batch = self.store.new_batch(request_id, topic, result.cards, international=True)
+            for notice in result.notices:
+                self.telegram.message(editor, notice[:1000])
+            self._cards(editor, batch)
+
+        self._background(editor, "search", f"{NEWS_LABELS[mode]}. Ищу и проверяю российские упоминания.", run)
 
     def _background(self, editor, key, notice, action):
         with self.lock:
@@ -167,7 +194,9 @@ class EditorBot:
         facts = event["facts"]
         title = event["title"][:400]
         status = "Справка редактора сохранена." if facts else "Источник и факты требуют проверки."
-        self._send(editor, f"#{event['id']} · {title}\n{event['url']}\n\n{status}", [
+        card = self.store.news_card(event["id"])
+        body = describe_card(card) if card else f"{title}\n{event['url']}"
+        self._send(editor, f"#{event['id']} · {body}\n\n{status}", [
             self._option(event, "Выбрать", "pick"),
             self._option(event, "Уточнить факты", "facts"),
             self._option(event, "Отложить", "deferred"),
@@ -239,7 +268,8 @@ class EditorBot:
 
     def _generate(self, editor, event, preset):
         def run():
-            source = {"title": event["title"], "url": event["url"], "published_at": None}
+            card = self.store.news_card(event["id"])
+            source = {"title": event["title"], "url": card.url if card else event["url"], "published_at": None}
             brief = self.workflow.analyze(source, event["facts"])
             draft = self.workflow.prepare({
                 "schema_version": "editorial-release/v1", "event_id": str(event["id"]),

@@ -14,14 +14,18 @@ class SearchError(RuntimeError):
     pass
 
 
+class SearchRateLimited(SearchError):
+    pass
+
+
 class YandexSearch:
     def __init__(self, api_key: str, folder_id: str, freshness_days: int = 14):
         self.api_key = api_key
         self.folder_id = folder_id
         self.freshness_days = freshness_days
 
-    def collect(self, query: str) -> list[Candidate]:
-        since = date.today() - timedelta(days=self.freshness_days)
+    def collect(self, query: str, *, freshness_days: int | None = None) -> list[Candidate]:
+        since = date.today() - timedelta(days=self.freshness_days if freshness_days is None else freshness_days)
         request = Request(
             "https://searchapi.api.cloud.yandex.net/v2/web/search",
             data=json.dumps({
@@ -45,6 +49,8 @@ class YandexSearch:
                 raise SearchError("Поисковик прислал неподдерживаемый XML.")
             root = ElementTree.fromstring(xml)
         except HTTPError as error:
+            if error.code == 429:
+                raise SearchRateLimited("Поисковик вернул HTTP 429.") from None
             raise SearchError(f"Поисковик вернул HTTP {error.code}.") from None
         except (URLError, TimeoutError, KeyError, TypeError, ValueError, binascii.Error, ElementTree.ParseError):
             raise SearchError("Поиск не завершился. Попробуй запустить его ещё раз.") from None

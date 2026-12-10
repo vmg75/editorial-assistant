@@ -5,18 +5,32 @@ import os
 from pathlib import Path
 from time import sleep
 
-from ..collectors.yandex import YandexSearch
 from ..collectors.serpapi import SerpApiSearch
+from ..collectors.yandex import SearchError, YandexSearch
 from ..configure import load_models
+from ..editorial.news import InternationalNews, NEWS_LABELS, describe_card
 from ..editorial.orchestrator import Orchestrator
 from ..editorial.profile import load_guidance
 from ..editorial.store import EditorialStore
+from ..models.base import ModelError
 from .api import Telegram, TelegramError
 from .bot import EditorBot
 from .env import load_env
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+def search_collectors():
+    collectors = {}
+    if os.environ.get("YANDEX_SEARCH_API_KEY") and os.environ.get("YANDEX_SEARCH_FOLDER_ID"):
+        collectors["yandex"] = YandexSearch(os.environ["YANDEX_SEARCH_API_KEY"], os.environ["YANDEX_SEARCH_FOLDER_ID"])
+    if os.environ.get("SERPAPI_API_KEY"):
+        collectors["google"] = SerpApiSearch(
+            os.environ["SERPAPI_API_KEY"], language=os.environ.get("SERPAPI_LANGUAGE", "en"),
+            country=os.environ.get("SERPAPI_COUNTRY", "us"), proxy=os.environ.get("EDITORIAL_SEARCH_SOCKS_PROXY", ""),
+        )
+    return collectors
 
 
 def poll(bot, telegram):
@@ -44,17 +58,40 @@ def main():
     parser.add_argument("--editorial", type=Path, default=Path("config/editorial"))
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--check", action="store_true", help="Проверить локальные конфиги и базу.")
+    parser.add_argument("--preview-news", nargs=2, metavar=("РЕЖИМ", "ТЕМА"),
+                        help="Напечатать пробную подборку без записи в базу и отправки в Telegram.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         channels = json.loads(args.channels.read_text(encoding="utf-8"))
         guidance = load_guidance(args.editorial, channels)
-        workflow = Orchestrator(load_models(args.models), channels, guidance=guidance)
-        store = EditorialStore(args.database)
+        models = load_models(args.models)
+        workflow = Orchestrator(models, channels, guidance=guidance)
         if args.check:
+            EditorialStore(args.database)
             print("Конфигурация и база Telegram-бота готовы.")
             return
         load_env(args.env_file)
+        collectors = search_collectors()
+        experts_path = args.models.with_name("experts.json")
+        international = (InternationalNews(collectors.get("google"), collectors["yandex"], models,
+                                           experts_path if experts_path.is_file() else Path("examples/experts.json"),
+                                           expert_proxy=os.environ.get("EDITORIAL_SEARCH_SOCKS_PROXY", ""),
+                                           locales=os.environ.get("EDITORIAL_NEWS_EDITIONS", ""))
+                         if "yandex" in collectors else None)
+        if args.preview_news:
+            mode, topic = args.preview_news
+            if mode not in NEWS_LABELS or not topic.strip() or len(topic) > 330:
+                raise ValueError("Укажи режим news, experts или popular и тему до 330 символов.")
+            if not international:
+                raise SearchError("Для проверки российских упоминаний нужны настройки Яндекс Search API.")
+            result = international.collect(topic, mode)
+            for notice in result.notices:
+                print(notice)
+            print("\n\n".join(describe_card(card) for card in result.cards[:3]) or "Подходящих карточек нет.")
+            return
+
+        store = EditorialStore(args.database)
         search_provider = os.environ.get("EDITORIAL_SEARCH_PROVIDER", "yandex").lower()
         provider_keys = {"yandex": ("YANDEX_SEARCH_API_KEY", "YANDEX_SEARCH_FOLDER_ID"),
                          "google": ("SERPAPI_API_KEY",)}
@@ -77,16 +114,10 @@ def main():
                 raise ValueError("EDITORIAL_BOT_ID должен быть положительным числом.")
             if telegram.call("getMe", {}).get("id") != int(expected_id):
                 raise ValueError("Токен принадлежит другому Telegram-боту.")
-        if search_provider == "google":
-            search = SerpApiSearch(os.environ["SERPAPI_API_KEY"],
-                                   language=os.environ.get("SERPAPI_LANGUAGE", "en"),
-                                   country=os.environ.get("SERPAPI_COUNTRY", "us"),
-                                   proxy=os.environ.get("EDITORIAL_SEARCH_SOCKS_PROXY", ""))
-        else:
-            search = YandexSearch(os.environ["YANDEX_SEARCH_API_KEY"], os.environ["YANDEX_SEARCH_FOLDER_ID"])
         bot = EditorBot(
-            telegram, store, workflow, {search_provider: search}, editors,
+            telegram, store, workflow, {search_provider: collectors[search_provider]}, editors,
             os.environ.get("EDITORIAL_SEARCH_QUERY", "новости правила этикета поведение общественные места"),
+            international_news=international,
         )
         try:
             poll(bot, telegram)
@@ -94,7 +125,7 @@ def main():
             bot.close()
     except KeyboardInterrupt:
         pass
-    except (ValueError, OSError, TelegramError) as error:
+    except (ValueError, OSError, ModelError, SearchError, TelegramError) as error:
         parser.exit(1, f"{error}\n")
 
 
