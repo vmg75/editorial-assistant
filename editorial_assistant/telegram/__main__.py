@@ -6,6 +6,7 @@ from pathlib import Path
 from time import sleep
 
 from ..collectors.yandex import YandexSearch
+from ..collectors.serpapi import SerpApiSearch
 from ..configure import load_models
 from ..editorial.orchestrator import Orchestrator
 from ..editorial.profile import load_guidance
@@ -54,7 +55,12 @@ def main():
             print("Конфигурация и база Telegram-бота готовы.")
             return
         load_env(args.env_file)
-        required = ("EDITORIAL_BOT_TOKEN", "EDITORIAL_EDITOR_IDS", "YANDEX_SEARCH_API_KEY", "YANDEX_SEARCH_FOLDER_ID")
+        search_provider = os.environ.get("EDITORIAL_SEARCH_PROVIDER", "yandex").lower()
+        provider_keys = {"yandex": ("YANDEX_SEARCH_API_KEY", "YANDEX_SEARCH_FOLDER_ID"),
+                         "google": ("SERPAPI_API_KEY",)}
+        if search_provider not in provider_keys:
+            raise ValueError("EDITORIAL_SEARCH_PROVIDER должен быть yandex или google.")
+        required = ("EDITORIAL_BOT_TOKEN", "EDITORIAL_EDITOR_IDS") + provider_keys[search_provider]
         missing = [name for name in required if not os.environ.get(name)]
         if missing:
             raise ValueError("Задай переменные окружения: " + ", ".join(missing))
@@ -71,9 +77,15 @@ def main():
                 raise ValueError("EDITORIAL_BOT_ID должен быть положительным числом.")
             if telegram.call("getMe", {}).get("id") != int(expected_id):
                 raise ValueError("Токен принадлежит другому Telegram-боту.")
-        search = YandexSearch(os.environ["YANDEX_SEARCH_API_KEY"], os.environ["YANDEX_SEARCH_FOLDER_ID"])
+        if search_provider == "google":
+            search = SerpApiSearch(os.environ["SERPAPI_API_KEY"],
+                                   language=os.environ.get("SERPAPI_LANGUAGE", "en"),
+                                   country=os.environ.get("SERPAPI_COUNTRY", "us"),
+                                   proxy=os.environ.get("EDITORIAL_SEARCH_SOCKS_PROXY", ""))
+        else:
+            search = YandexSearch(os.environ["YANDEX_SEARCH_API_KEY"], os.environ["YANDEX_SEARCH_FOLDER_ID"])
         bot = EditorBot(
-            telegram, store, workflow, {"yandex": search}, editors,
+            telegram, store, workflow, {search_provider: search}, editors,
             os.environ.get("EDITORIAL_SEARCH_QUERY", "новости правила этикета поведение общественные места"),
         )
         try:

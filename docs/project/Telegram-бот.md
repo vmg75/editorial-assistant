@@ -45,7 +45,9 @@ cp -Rn examples/editorial/. config/editorial/
 python3 -m editorial_assistant.telegram --check
 ```
 
-Рабочему процессу нужны переменные `EDITORIAL_BOT_TOKEN`, `EDITORIAL_EDITOR_IDS` (числовые Telegram ID через запятую), `YANDEX_SEARCH_API_KEY` и `YANDEX_SEARCH_FOLDER_ID`. Для OpenRouter задаётся `OPENROUTER_API_KEY`. Для Codex нужен отдельный рабочий профиль с доступом к выбранной модели. `EDITORIAL_SEARCH_QUERY` позволяет заменить тему по умолчанию. Данные по умолчанию сохраняются в `data/editorial.sqlite3`. Запускать один процесс на один Telegram-бот через long polling.
+Рабочему процессу нужны переменные `EDITORIAL_BOT_TOKEN`, `EDITORIAL_EDITOR_IDS` (числовые Telegram ID через запятую) и настройки выбранного поисковика. Для OpenRouter задаётся `OPENROUTER_API_KEY`. Для Codex нужен отдельный рабочий профиль с доступом к выбранной модели. `EDITORIAL_SEARCH_QUERY` позволяет заменить тему по умолчанию. Данные по умолчанию сохраняются в `data/editorial.sqlite3`. Запускать один процесс на один Telegram-бот через long polling.
+
+Поисковик выбирается переменной `EDITORIAL_SEARCH_PROVIDER` в `.env`. Значение `yandex` используется по умолчанию и требует `YANDEX_SEARCH_API_KEY` и `YANDEX_SEARCH_FOLDER_ID`. Значение `google` включает Google через SerpApi и требует `SERPAPI_API_KEY`. `SERPAPI_LANGUAGE` и `SERPAPI_COUNTRY` задают язык интерфейса и регион поиска, по умолчанию `en` и `us`. Они влияют на выдачу, а происхождение каждого источника редактор проверяет отдельно. Поиск ограничен последними 14 днями по фильтру Google. Для SerpApi можно задать `EDITORIAL_SEARCH_SOCKS_PROXY=socks5h://127.0.0.1:1080`; по умолчанию подключение прямое. После изменения параметров перезапусти службу.
 
 ```sh
 python3 -m editorial_assistant.telegram
