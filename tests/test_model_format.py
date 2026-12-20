@@ -1,7 +1,10 @@
 import json
+from pathlib import Path
 import unittest
 
+from editorial_assistant.configure import preview_prompt
 from editorial_assistant.editorial.agents import EditorialAgents
+from editorial_assistant.editorial.profile import load_guidance
 from editorial_assistant.models.base import ModelError
 
 
@@ -16,6 +19,30 @@ class SequenceModels:
 
 
 class ModelFormatTest(unittest.TestCase):
+    def test_preview_matches_the_writer_for_a_legacy_revision(self):
+        root = Path(__file__).resolve().parents[1] / "examples"
+        registry = json.loads((root / "channels-expanded.json").read_text(encoding="utf-8"))
+        guidance = load_guidance(root / "editorial", registry)
+        models = SequenceModels(['{"telegram_digest":{"content":"Текст"}}'])
+        data = {
+            "brief": "Материал источника\nИсходная страница\n\nДополнение редактора\n"
+                     "Факт редактора\n\nСправка исследователя\nКороткая справка",
+            "source_url": "https://example.org/article",
+            "previous": {"telegram_digest": {"content": "Предыдущий текст"}},
+            "comments": {"telegram_digest": "Сократить [ссылку](https://t.me/demo/3)\nи финал."},
+        }
+        preview = preview_prompt(guidance, "telegram_digest", "author", data)
+        EditorialAgents(models, guidance).write(
+            data["brief"], {"telegram_digest": ["content"]}, data["previous"], data["comments"],
+            source_url=data["source_url"],
+        )
+        self.assertEqual(models.calls[0], ("text", preview["system"], preview["user"]))
+        self.assertNotIn("Основной Telegram-канал", preview["system"])
+        self.assertNotIn("t.me", preview["user"])
+        self.assertNotIn("Исходная страница", preview["user"])
+        self.assertEqual(json.loads(preview["user"])["brief"], "Короткая справка\n\nФакты редактора\nФакт редактора")
+        self.assertEqual(json.loads(preview["user"])["comments"]["telegram_digest"], "Сократить ссылку\nи финал.")
+
     def test_markdown_json_and_review(self):
         models = SequenceModels(['```json\n{"telegram": {"content": "Текст"}}\n```',
                                  '```json\n{"verdict":"PASS","notes":""}\n```'])

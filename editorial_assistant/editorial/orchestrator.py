@@ -91,7 +91,7 @@ class Orchestrator:
             raise ValueError("\n".join(errors))
         return Draft(
             json.dumps(release, ensure_ascii=False, sort_keys=True), draft.brief, draft.illustration,
-            self.agents.review(draft.brief, release["materials"]), parent,
+            self.agents.review(draft.brief, release["materials"], source_url=release["source"]["url"]), parent,
             json.dumps({"manual": {channel: {field: value}}}, ensure_ascii=False),
         )
 
@@ -112,9 +112,10 @@ class Orchestrator:
             for channel in targets
         }
         previous = {key: release["materials"][key] for key in comments}
+        source_url = release["source"]["url"]
         with ThreadPoolExecutor(max_workers=2) as executor:
             text_job = (
-                executor.submit(self.agents.write, brief, formats, previous, comments)
+                executor.submit(self.agents.write, brief, formats, previous, comments, source_url=source_url)
                 if formats else None
             )
             image_job = None
@@ -134,7 +135,7 @@ class Orchestrator:
         if errors:
             raise ValueError("\n".join(errors))
         review = (
-            self.agents.review(brief, release["materials"])
+            self.agents.review(brief, release["materials"], source_url=source_url)
             if formats or prior_review is None else prior_review
         )
         return Draft(

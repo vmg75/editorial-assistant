@@ -137,6 +137,10 @@ class BotTest(unittest.TestCase):
         self.click("Выбрать")
         self.click("Telegram + сайт")
         self.assertEqual(self.store.event(2)["version"], 1)
+        request = self.writer.requests[-1][1]
+        self.assertEqual(request["brief"], "Факты для подготовки выпуска.")
+        self.assertTrue(request["source_url"].startswith("https://example.org/"))
+        self.assertNotIn("comments", request)
         self.assertEqual(len(self.telegram.documents), 1)
         self.click("Согласовать")
         obsolete = self.telegram.button("Подтвердить версию")

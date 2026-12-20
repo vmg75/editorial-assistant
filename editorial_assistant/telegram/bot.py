@@ -289,12 +289,15 @@ class EditorBot:
             except ArticleUnavailable:
                 if not event["facts"]:
                     raise
-                excerpt = event["facts"]
-            brief = self.workflow.analyze(source, excerpt)
+                brief = f"Факты редактора\n{event['facts']}"
+            else:
+                brief = self.workflow.analyze(source, excerpt)
+                if event["facts"]:
+                    brief += f"\n\nФакты редактора\n{event['facts']}"
             draft = self.workflow.prepare({
                 "schema_version": "editorial-release/v1", "event_id": str(event["id"]),
                 "source": source, "preset": preset,
-            }, f"Материал источника\n{excerpt}\n\nДополнение редактора\n{event['facts']}\n\nСправка исследователя\n{brief}")
+            }, brief)
             self.store.save_draft(event["id"], event["stamp"], draft)
             self._preview(editor, self.store.event(event["id"]))
 

@@ -27,6 +27,15 @@ python3 -m editorial_assistant.configure examples/models.json
 python3 -m unittest discover -s tests -v
 ```
 
+Дерево Voice показывает общий голос, правила форматов и дополнения каналов из реестра.
+
+```sh
+python3 -m editorial_assistant.configure voice
+python3 -m editorial_assistant.configure voice --channels examples/channels.json --editorial examples/editorial
+```
+
+Configure также показывает отдельный запрос автора или проверяющего для выбранного канала. [Профили Voice и предпросмотр](docs/project/Telegram-бот.md#редакционный-профиль).
+
 Для браузерного адаптера Playwright устанавливается отдельно в активном виртуальном окружении.
 
 ```sh

@@ -47,7 +47,7 @@ class RecordedWriter:
         return json.dumps(
             {
                 channel: {
-                    field: "primer" if field == "slug" else request["comments"].get(channel, "Текст")
+                    field: "primer" if field == "slug" else request.get("comments", {}).get(channel, "Текст")
                     for field in fields
                 }
                 for channel, fields in request["formats"].items()
@@ -112,8 +112,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("сцена сохранила смысл при обрезке", self.illustrator.requests[-1][1])
         workflow.prepare(dict(self.example, preset="telegram"), "Справка")
         self.assertIn("Главный жест или предмет", self.illustrator.requests[-1][1])
-        self.assertIn("Начинай с конкретной ситуации", guidance["channel_voice"]["telegram_digest"])
-        self.assertNotIn("Основной Telegram-канал", guidance["channel_voice"]["telegram_digest"])
+        self.assertIn("Начинай с конкретной ситуации", guidance["format_voice"]["telegram"])
+        self.assertEqual(guidance["channel_voice"]["telegram_digest"], "")
 
     def test_text_feedback_preserves_other_channels_and_image(self):
         original = self.workflow.prepare(self.example, "Справка")
