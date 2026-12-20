@@ -5,6 +5,7 @@ from threading import Event, Lock, Thread
 from ..collectors.base import Candidate, article_key, collect_candidates
 from ..collectors.article import ArticleLoader, ArticleUnavailable
 from ..collectors.yandex import SearchError
+from ..editorial.agents import split_legacy_brief
 from ..editorial.news import NEWS_LABELS, describe_card
 from ..editorial.store import StaleAction
 from ..models.base import ModelError
@@ -280,20 +281,28 @@ class EditorBot:
             for name, settings in self.workflow.channels["presets"].items()
         ])
 
+    def _research_brief(self, source, facts, *, saved_excerpt=""):
+        source_kind = "live_article"
+        try:
+            excerpt = self.article_loader.load(source["url"])
+        except ArticleUnavailable:
+            if saved_excerpt:
+                excerpt = saved_excerpt
+                source_kind = "saved_article"
+            elif facts:
+                return f"Факты редактора\n{facts}", "editor_facts"
+            else:
+                raise
+        brief = self.workflow.analyze(source, excerpt)
+        if facts:
+            brief += f"\n\nФакты редактора\n{facts}"
+        return brief, source_kind
+
     def _generate(self, editor, event, preset):
         def run():
             card = self.store.news_card(event["id"])
             source = {"title": event["title"], "url": card.url if card else event["url"], "published_at": None}
-            try:
-                excerpt = self.article_loader.load(source["url"])
-            except ArticleUnavailable:
-                if not event["facts"]:
-                    raise
-                brief = f"Факты редактора\n{event['facts']}"
-            else:
-                brief = self.workflow.analyze(source, excerpt)
-                if event["facts"]:
-                    brief += f"\n\nФакты редактора\n{event['facts']}"
+            brief, _ = self._research_brief(source, event["facts"])
             draft = self.workflow.prepare({
                 "schema_version": "editorial-release/v1", "event_id": str(event["id"]),
                 "source": source, "preset": preset,
@@ -321,14 +330,17 @@ class EditorBot:
             extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[image.media_type]
             self.telegram.document(editor, f"cover-v{version}.{extension}", image.media_type, image.content,
                                    f"Иллюстрация выпуска #{event['id']} v{version}")
+        review_text = f"Проверка {draft.review.verdict}"
         if draft.review.notes:
-            self._text(editor, f"Проверка {draft.review.verdict}\n{draft.review.notes}")
+            review_text += "\n" + draft.review.notes
+        self._text(editor, review_text)
         options = [self._option(event, "История версий", "history")]
         if event["state"] == "draft" and event["version"] == version:
             options += [
                 self._option(event, "Замечание к тексту", "text_menu"),
                 self._option(event, "Заменить текст вручную", "manual_menu"),
                 self._option(event, "Замечание к рисунку", "image"),
+                self._option(event, "Обновить справку и проверить", "refresh_brief"),
                 self._option(event, "Согласовать", "confirm", fingerprint=draft.fingerprint),
             ]
         status = "Предпросмотр сохранён."
@@ -365,6 +377,8 @@ class EditorBot:
             self._send(editor, "Что изменить?", options)
         elif kind in {"text", "manual", "image"}:
             self._ask(editor, action, "Ответь новым текстом поля." if kind == "manual" else "Ответь замечанием к этой версии.")
+        elif kind == "refresh_brief":
+            self._refresh_brief(editor, event, draft)
         elif kind == "confirm":
             detail = "\nПроверяющий оставил замечания." if draft.review.verdict == "REVISE" else ""
             self._send(editor, f"Согласовать выпуск #{event['id']} v{event['version']}?{detail}", [
@@ -374,6 +388,30 @@ class EditorBot:
         elif kind == "approve":
             self.store.approve(event["id"], event["stamp"], action["fingerprint"], editor)
             self.telegram.message(editor, "Версия согласована. Для каждой площадки создана запись на доставку.")
+
+    def _refresh_brief(self, editor, event, draft):
+        def run():
+            legacy = split_legacy_brief(draft.brief)
+            if legacy is None:
+                snapshots = self.store.query(
+                    "SELECT brief FROM drafts WHERE event_id=? AND version<? AND brief LIKE ? "
+                    "ORDER BY version DESC LIMIT 1", (event["id"], event["version"], "Материал источника\n%"),
+                )
+                if snapshots:
+                    legacy = split_legacy_brief(snapshots[0]["brief"])
+            saved_excerpt, old_facts, _ = legacy if legacy else ("", "", "")
+            brief, source_kind = self._research_brief(
+                draft.release["source"], event["facts"] or old_facts, saved_excerpt=saved_excerpt,
+            )
+            refreshed = self.workflow.refresh_brief(draft, brief, source_kind=source_kind)
+            self.store.save_draft(event["id"], event["stamp"], refreshed)
+            if source_kind == "saved_article":
+                self.telegram.message(editor, "Источник сейчас недоступен. Справка обновлена по сохранённому тексту статьи.")
+            elif source_kind == "editor_facts":
+                self.telegram.message(editor, "Источник сейчас недоступен. Для проверки использованы факты редактора.")
+            self._preview(editor, self.store.event(event["id"]))
+
+        self._background(editor, event["id"], "Обновляю справку и повторяю проверку.", run)
 
     def _receive_reply(self, editor, message_id, action, text):
         event = self.store.event(action["event"])

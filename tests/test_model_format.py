@@ -1,6 +1,8 @@
 import json
+from datetime import datetime
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from editorial_assistant.configure import preview_prompt
 from editorial_assistant.editorial.agents import EditorialAgents
@@ -19,6 +21,18 @@ class SequenceModels:
 
 
 class ModelFormatTest(unittest.TestCase):
+    def test_research_and_review_receive_current_editorial_date_on_each_call(self):
+        models = SequenceModels(["Справка", '{"verdict":"PASS","notes":""}'])
+        agents = EditorialAgents(models)
+        with patch("editorial_assistant.editorial.agents.datetime") as clock:
+            clock.now.side_effect = [datetime(2026, 12, 20, 23, 59), datetime(2026, 12, 21, 0, 1)]
+            agents.research({"url": "https://example.org"}, "Дата публикации 04.12.2026")
+            agents.review("Старая текущая дата 09.05.2026", {})
+        self.assertIn("Europe/Moscow): 2026-12-20", models.calls[0][1])
+        self.assertIn("Europe/Moscow): 2026-12-21", models.calls[1][1])
+        self.assertIn("используй дату редакции", models.calls[1][1])
+        self.assertIn("09.05.2026", models.calls[1][2])
+
     def test_preview_matches_the_writer_for_a_legacy_revision(self):
         root = Path(__file__).resolve().parents[1] / "examples"
         registry = json.loads((root / "channels-expanded.json").read_text(encoding="utf-8"))

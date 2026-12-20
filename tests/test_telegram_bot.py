@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from editorial_assistant.collectors.base import Candidate
+from editorial_assistant.collectors.article import ArticleUnavailable
 from editorial_assistant.collectors.yandex import YandexSearch
 from editorial_assistant.editorial.orchestrator import Orchestrator
 from editorial_assistant.editorial.store import EditorialStore
@@ -189,6 +190,52 @@ class BotTest(unittest.TestCase):
         self.click("Пропустить")
         self.send("/search третья подборка", update_id=402)
         self.assertEqual([event["id"] for event in self.store.latest()], [2])
+
+    def test_refresh_brief_rechecks_same_materials_and_rejects_old_action(self):
+        self.send("/search")
+        self.click("Выбрать")
+        self.click("Telegram")
+        original = self.store.draft(2, 1)
+        token = self.telegram.button("Обновить справку и проверить")
+        with patch.object(self.bot.article_loader, "load", return_value="Обновлённая статья") as load:
+            with patch.object(self.workflow, "analyze", return_value="Новая справка") as analyze:
+                self.click("Обновить справку и проверить")
+        load.assert_called_once_with(original.release["source"]["url"])
+        analyze.assert_called_once_with(original.release["source"], "Обновлённая статья")
+        refreshed = self.store.draft(2, 2)
+        self.assertEqual(refreshed.brief, "Новая справка")
+        self.assertEqual(refreshed.parent_revision, 1)
+        self.assertEqual(refreshed.release["materials"], original.release["materials"])
+        self.assertEqual(refreshed.illustration, original.illustration)
+        self.assertEqual(json.loads(refreshed.feedback_json), {"research_refresh": "live_article"})
+        self.assertEqual(len(self.writer.requests), 1)
+        self.assertEqual(len(self.illustrator.requests), 1)
+        self.assertEqual(refreshed.review.verdict, "PASS")
+        self.click("", token=token)
+        self.assertIn("устарела", self.telegram.messages[-1][1])
+        self.assertEqual(self.store.event(2)["version"], 2)
+        self.assertFalse(self.store.query("SELECT * FROM deliveries"))
+
+    def test_refresh_legacy_brief_uses_saved_source_if_live_page_unavailable(self):
+        self.send("/search")
+        self.click("Выбрать")
+        legacy = ("Материал источника\nСохранённая страница\n\nДополнение редактора\n"
+                  "Факт редактора\n\nСправка исследователя\nСтарая справка")
+        with patch.object(self.workflow, "analyze", return_value=legacy):
+            self.click("Telegram")
+        with patch.object(self.bot.article_loader, "load", side_effect=ArticleUnavailable("Страница недоступна")):
+            with patch.object(self.workflow, "analyze", return_value="Свежая справка") as analyze:
+                self.click("Обновить справку и проверить")
+        analyze.assert_called_once_with(self.store.draft(2, 1).release["source"], "Сохранённая страница")
+        refreshed = self.store.draft(2, 2)
+        self.assertEqual(refreshed.brief, "Свежая справка\n\nФакты редактора\nФакт редактора")
+        self.assertEqual(json.loads(refreshed.feedback_json), {"research_refresh": "saved_article"})
+        self.assertTrue(any("сохранённому тексту" in message[1] for message in self.telegram.messages))
+        with patch.object(self.bot.article_loader, "load", side_effect=ArticleUnavailable("Страница недоступна")):
+            with patch.object(self.workflow, "analyze", return_value="Повторная справка") as analyze:
+                self.click("Обновить справку и проверить")
+        analyze.assert_called_once_with(refreshed.release["source"], "Сохранённая страница")
+        self.assertEqual(self.store.draft(2, 3).brief, "Повторная справка\n\nФакты редактора\nФакт редактора")
 
     def test_access_and_unmatched_reply(self):
         self.send("/search секретная тема", actor=43)

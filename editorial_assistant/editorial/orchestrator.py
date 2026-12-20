@@ -96,6 +96,18 @@ class Orchestrator:
             json.dumps({"manual": {channel: {field: value}}}, ensure_ascii=False),
         )
 
+    def refresh_brief(self, draft: Draft, brief: str, *, source_kind: str) -> Draft:
+        if not brief.strip():
+            raise ValueError("Исследователь вернул пустую справку.")
+        release = draft.release
+        parent = release["revision"]
+        release["revision"] += 1
+        review = self.agents.review(brief, release["materials"], source_url=release["source"]["url"])
+        return Draft(
+            json.dumps(release, ensure_ascii=False, sort_keys=True), brief, draft.illustration,
+            review, parent, json.dumps({"research_refresh": source_kind}, ensure_ascii=False),
+        )
+
     def _compose(
         self,
         release: dict,
