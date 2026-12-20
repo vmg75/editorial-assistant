@@ -36,6 +36,15 @@ python3 -m editorial_assistant.configure voice --channels examples/channels.json
 
 Configure также показывает отдельный запрос автора или проверяющего для выбранного канала. [Профили Voice и предпросмотр](docs/project/Telegram-бот.md#редакционный-профиль).
 
+Размеры иллюстраций каналов и наборов можно увидеть и изменить через Configure.
+
+```sh
+python3 -m editorial_assistant.configure image
+python3 -m editorial_assistant.configure image --channel telegram_main --size 1080x1350
+```
+
+Для Telegram задано 1080×1350 (4:5). Настройки передаются в API генератора. [Профили изображений](docs/project/Telegram-бот.md#размер-изображений).
+
 Для браузерного адаптера Playwright устанавливается отдельно в активном виртуальном окружении.
 
 ```sh

@@ -64,8 +64,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         channels = json.loads(args.channels.read_text(encoding="utf-8"))
-        guidance = load_guidance(args.editorial, channels)
         models = load_models(args.models)
+        guidance = load_guidance(args.editorial, channels, image_model=models.choices["image"].model)
         workflow = Orchestrator(models, channels, guidance=guidance)
         if args.check:
             EditorialStore(args.database)

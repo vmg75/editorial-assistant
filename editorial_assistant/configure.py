@@ -1,15 +1,17 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 
 from .editorial.agents import EditorialPrompts
 from .editorial.profile import load_guidance, voice_path
 from .models.api import ChatAPI
 from .models.codex import Codex
+from .models.image_size import validate_image_size
 from .models.openrouter import OpenRouter
 from .models.routing import ModelChoice, Models
-from .validate import MATERIAL_FIELDS
+from .validate import MATERIAL_FIELDS, validate_registry
 
 
 def load_models(path: Path) -> Models:
@@ -109,13 +111,66 @@ def configure_voice(argv) -> None:
         parser.exit(1, f"{error}\n")
 
 
+def configure_image(argv) -> None:
+    parser = argparse.ArgumentParser(prog="configure image", description="Размеры иллюстраций каналов и наборов.")
+    parser.add_argument("--channels", type=Path, default=Path("config/channels.json"))
+    parser.add_argument("--editorial", type=Path, default=Path("config/editorial"))
+    parser.add_argument("--models", type=Path, default=Path("config/models.json"))
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--channel", help="ID канала.")
+    target.add_argument("--preset", help="ID набора площадок.")
+    parser.add_argument("--size", help="Точное разрешение, например 1080x1350.")
+    parser.add_argument("--resolution", help="Уровень разрешения, например 2K.")
+    parser.add_argument("--aspect-ratio", help="Соотношение сторон, например 4:5.")
+    args = parser.parse_args(argv)
+    settings = {key: getattr(args, key) for key in ("size", "resolution", "aspect_ratio")
+                if getattr(args, key) is not None}
+    if settings and not (args.channel or args.preset):
+        parser.error("Для изменения размера укажи --channel или --preset.")
+    try:
+        registry = json.loads(args.channels.read_text(encoding="utf-8"))
+        errors = validate_registry(registry)
+        if errors:
+            raise ValueError("\n".join(errors))
+        model = load_models(args.models).choices["image"].model
+        group = "channels" if args.channel else "presets"
+        identifier = args.channel or args.preset
+        if identifier and (identifier not in registry[group] or not re.fullmatch(r"[A-Za-z0-9_-]+", identifier)):
+            raise ValueError(f"ID {identifier} отсутствует в реестре или содержит недопустимые символы.")
+        if settings:
+            settings = validate_image_size(settings, model)
+            path = args.editorial / group / identifier / "image.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"Сохранено: {path}")
+        guidance = load_guidance(args.editorial, registry, image_model=model)
+        print(f"Image · {model}")
+        for name, key, title in (("channels", "channel_image_size", "Каналы"),
+                                 ("presets", "preset_image_size", "Наборы")):
+            if identifier and name != group:
+                continue
+            print(title)
+            for item, size in guidance[key].items():
+                if identifier and item != identifier:
+                    continue
+                label = registry[name][item]["label"]
+                dimensions = ", ".join(f"{field}={value}" for field, value in size.items()) or "размер модели по умолчанию"
+                print(f"  {label} ({item}) · {dimensions}")
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+
+
 def main() -> None:
     if sys.argv[1:2] == ["voice"]:
         configure_voice(sys.argv[2:])
         return
+    if sys.argv[1:2] == ["image"]:
+        configure_image(sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(
         description="Проверка конфигурации моделей без вызова API.",
-        epilog="Дерево редакционных правил: python -m editorial_assistant.configure voice --help",
+        epilog=("Редакционные правила: python -m editorial_assistant.configure voice --help. "
+                "Размеры иллюстраций: python -m editorial_assistant.configure image --help."),
     )
     parser.add_argument("config", type=Path)
     args = parser.parse_args()

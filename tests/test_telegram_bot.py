@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ImmediateExecutor:
-    def submit(self, function, *args):
-        function(*args)
+    def submit(self, function, *args, **kwargs):
+        function(*args, **kwargs)
 
     def shutdown(self):
         pass

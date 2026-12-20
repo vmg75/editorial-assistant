@@ -31,5 +31,6 @@ class TextProvider(Protocol):
 
 class ImageProvider(Protocol):
     def illustrate(
-        self, model: str, prompt: str, reference: Illustration | None = None
+        self, model: str, prompt: str, reference: Illustration | None = None, *,
+        sizing: dict | None = None,
     ) -> Illustration: ...

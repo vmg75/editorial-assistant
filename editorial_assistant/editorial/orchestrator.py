@@ -40,6 +40,7 @@ class Orchestrator:
         self.agents = EditorialAgents(models, guidance)
         self.image_guidance = (guidance or {}).get("image", "")
         self.preset_images = (guidance or {}).get("preset_image", {})
+        self.preset_image_sizes = (guidance or {}).get("preset_image_size", {})
         self.channels = channels
 
     def analyze(self, source: dict, excerpt: str) -> str:
@@ -126,7 +127,8 @@ class Orchestrator:
                     prompt = image_guidance + "\n\n" + prompt
                 if image_comment:
                     prompt += "\nЗамечание редактора к иллюстрации: " + image_comment
-                image_job = executor.submit(self.models.illustrate, prompt, illustration)
+                sizing = self.preset_image_sizes.get(release["preset"], {})
+                image_job = executor.submit(self.models.illustrate, prompt, illustration, sizing=sizing)
             if text_job is not None:
                 release["materials"].update(text_job.result())
             if image_job is not None:

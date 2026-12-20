@@ -31,6 +31,9 @@ class Models:
         choice = self.choices[task]
         return self.text_providers[choice.provider].complete(choice.model, instruction, material)
 
-    def illustrate(self, prompt: str, reference: Illustration | None = None) -> Illustration:
+    def illustrate(self, prompt: str, reference: Illustration | None = None, *, sizing: dict | None = None) -> Illustration:
         choice = self.choices["image"]
-        return self.image_providers[choice.provider].illustrate(choice.model, prompt, reference)
+        provider = self.image_providers[choice.provider]
+        if sizing:
+            return provider.illustrate(choice.model, prompt, reference, sizing=sizing)
+        return provider.illustrate(choice.model, prompt, reference)

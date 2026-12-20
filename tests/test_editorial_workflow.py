@@ -13,6 +13,7 @@ from editorial_assistant.editorial.orchestrator import Orchestrator
 from editorial_assistant.editorial.profile import load_guidance
 from editorial_assistant.models.base import Illustration, ModelError
 from editorial_assistant.models.codex import Codex
+from editorial_assistant.models.image_size import validate_image_size
 from editorial_assistant.models.openrouter import OpenRouter
 from editorial_assistant.models.routing import ModelChoice, Models
 
@@ -60,10 +61,10 @@ class RecordedIllustrator:
         self.requests = []
         self.concurrency = None
 
-    def illustrate(self, model, prompt, reference=None):
+    def illustrate(self, model, prompt, reference=None, *, sizing=None):
         if self.concurrency:
             self.concurrency.wait(timeout=3)
-        self.requests.append((model, prompt, reference))
+        self.requests.append((model, prompt, reference, sizing))
         return Illustration(PNG)
 
 
@@ -112,6 +113,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("сцена сохранила смысл при обрезке", self.illustrator.requests[-1][1])
         workflow.prepare(dict(self.example, preset="telegram"), "Справка")
         self.assertIn("Главный жест или предмет", self.illustrator.requests[-1][1])
+        self.assertEqual(self.illustrator.requests[-1][3], {"size": "1080x1350"})
+        self.assertEqual(guidance["channel_image_size"]["website"], {"resolution": "2K", "aspect_ratio": "16:9"})
+        self.assertEqual(guidance["preset_image_size"]["telegram_and_site"], {"size": "1080x1350"})
+        self.assertEqual(guidance["channel_image_size"]["telegram_digest"], {"size": "1080x1350"})
         self.assertIn("Начинай с конкретной ситуации", guidance["format_voice"]["telegram"])
         self.assertEqual(guidance["channel_voice"]["telegram_digest"], "")
 
@@ -194,14 +199,27 @@ class AdapterTest(unittest.TestCase):
         response = {"data": [{"b64_json": base64.b64encode(PNG).decode()}]}
         adapter = OpenRouter()
         with patch.object(adapter, "_post", return_value=response) as post:
-            result = adapter.illustrate("image-model", "Правка", Illustration(PNG))
+            result = adapter.illustrate("bytedance-seed/seedream-5-5", "Правка", Illustration(PNG),
+                                         sizing={"size": "1080x1350"})
         endpoint, payload = post.call_args.args
         self.assertEqual(endpoint, "https://openrouter.ai/api/v1/images")
-        self.assertEqual(payload["model"], "image-model")
+        self.assertEqual(payload["model"], "bytedance-seed/seedream-5-5")
+        self.assertEqual(payload["size"], "1080x1350")
+        self.assertNotIn("resolution", payload)
         self.assertTrue(payload["input_references"][0]["image_url"]["url"].startswith("data:image/png;"))
         self.assertEqual(result.content, PNG)
         with self.assertRaises(ModelError):
             Illustration(b"GIF89a")
+
+    def test_seedream_image_size_validation(self):
+        model = "bytedance-seed/seedream-5-5"
+        self.assertEqual(validate_image_size({"size": "3840x2160"}, model), {"size": "3840x2160"})
+        self.assertEqual(validate_image_size({"resolution": "1.5K", "aspect_ratio": "4:5"}, model),
+                         {"resolution": "1.5K", "aspect_ratio": "4:5"})
+        for settings in ({"size": "512x512"}, {"size": "4000x4000"}, {"size": "1080x1350", "resolution": "2K"},
+                         {"resolution": "4K"}, {"aspect_ratio": "1:8"}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                validate_image_size(settings, model)
 
     def test_codex_receives_model_and_prompt_without_shell(self):
         def run(argv, **kwargs):

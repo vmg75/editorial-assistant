@@ -1,6 +1,8 @@
 from pathlib import Path
+import json
 import re
 
+from ..models.image_size import validate_image_size
 from ..validate import validate_registry
 
 
@@ -18,7 +20,7 @@ def voice_path(directory: Path) -> Path:
     return compact if compact.is_file() else directory / "voice.md"
 
 
-def load_guidance(root: Path, registry: dict) -> dict:
+def load_guidance(root: Path, registry: dict, *, image_model: str = "") -> dict:
     errors = validate_registry(registry)
     if errors:
         raise ValueError("\n".join(errors))
@@ -53,11 +55,35 @@ def load_guidance(root: Path, registry: dict) -> dict:
     guidance["channel_formats"] = {
         channel: settings["type"] for channel, settings in registry["channels"].items()
     }
+    def image_size(directory: Path) -> dict:
+        path = directory / "image.json"
+        if not path.is_file():
+            return {}
+        try:
+            return validate_image_size(json.loads(path.read_text(encoding="utf-8")), image_model)
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
+
+    default_size = image_size(root)
+    format_sizes = {
+        kind: image_size(root / "formats" / kind) or default_size
+        for kind in guidance["format_voice"]
+    }
+    guidance["channel_image_size"] = {
+        channel: (image_size(root / "channels" / channel) or format_sizes[settings["type"]])
+        if re.fullmatch(r"[A-Za-z0-9_-]+", channel) else format_sizes[settings["type"]]
+        for channel, settings in registry["channels"].items()
+    }
     guidance["preset_image"] = {}
+    guidance["preset_image_size"] = {}
     for preset, settings in registry["presets"].items():
         channels = settings["channels"]
         detail = extra("presets", preset, "image.md")
         if not detail and len(channels) == 1:
             detail = extra("channels", channels[0], "image.md")
         guidance["preset_image"][preset] = "\n\n".join(filter(None, (guidance["image"], detail)))
+        size = image_size(root / "presets" / preset) if re.fullmatch(r"[A-Za-z0-9_-]+", preset) else {}
+        channel_sizes = [guidance["channel_image_size"][channel] for channel in channels]
+        shared_size = channel_sizes[0] if all(item == channel_sizes[0] for item in channel_sizes) else default_size
+        guidance["preset_image_size"][preset] = size or shared_size
     return guidance

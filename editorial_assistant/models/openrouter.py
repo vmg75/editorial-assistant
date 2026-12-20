@@ -3,6 +3,7 @@ import binascii
 
 from .api import ChatAPI
 from .base import Illustration, ModelError
+from .image_size import validate_image_size
 
 
 class OpenRouter(ChatAPI):
@@ -10,9 +11,12 @@ class OpenRouter(ChatAPI):
         super().__init__("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY")
 
     def illustrate(
-        self, model: str, prompt: str, reference: Illustration | None = None
+        self, model: str, prompt: str, reference: Illustration | None = None, *,
+        sizing: dict | None = None,
     ) -> Illustration:
         payload = {"model": model, "prompt": prompt}
+        if sizing:
+            payload.update(validate_image_size(sizing, model))
         if reference is not None:
             encoded = base64.b64encode(reference.content).decode("ascii")
             payload["input_references"] = [
