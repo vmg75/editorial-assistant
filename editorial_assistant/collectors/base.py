@@ -16,6 +16,8 @@ class NewsArticle(Candidate):
     source: str = ""
     published_on: str = ""
     excerpt: str = ""
+    story_token: str = ""
+    source_market: str = ""
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,7 @@ class NewsCard(Candidate):
     related: tuple[str, ...] = ()
     russian_mentions: tuple[str, ...] = ()
     checked_on: str = ""
+    resonance: dict = field(default_factory=dict)
 
 
 class Collector(Protocol):

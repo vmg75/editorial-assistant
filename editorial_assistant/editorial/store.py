@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS batch_events (
 CREATE TABLE IF NOT EXISTS news_cards (
     event_id INTEGER PRIMARY KEY REFERENCES events(id), payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS news_runs (
+    batch_id INTEGER PRIMARY KEY REFERENCES batches(id), payload TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS search_cards (
     event_id INTEGER PRIMARY KEY REFERENCES events(id), annotation TEXT NOT NULL,
     foreign_selected INTEGER NOT NULL DEFAULT 0
@@ -106,6 +109,10 @@ class EditorialStore:
         rows = self.query("SELECT payload FROM news_cards WHERE event_id=?", (event_id,))
         return NewsCard(**json.loads(rows[0]["payload"])) if rows else None
 
+    def news_run(self, batch_id):
+        rows = self.query("SELECT payload FROM news_runs WHERE batch_id=?", (batch_id,))
+        return json.loads(rows[0]["payload"]) if rows else None
+
     def search_annotation(self, event_id):
         rows = self.query("SELECT annotation FROM search_cards WHERE event_id=?", (event_id,))
         return rows[0]["annotation"] if rows else ""
@@ -119,7 +126,7 @@ class EditorialStore:
             """SELECT events.url, events.title, news_cards.payload, drafts.release FROM events
                LEFT JOIN news_cards ON news_cards.event_id=events.id
                LEFT JOIN drafts ON drafts.event_id=events.id AND drafts.version=events.version
-               WHERE events.state='approved' ORDER BY events.id DESC LIMIT 100"""
+               WHERE events.state='approved' ORDER BY events.id DESC"""
         )
         archive = []
         for row in rows:
@@ -129,7 +136,8 @@ class EditorialStore:
             archive.append({"title": row["title"], "urls": list(dict.fromkeys(urls))})
         return archive
 
-    def new_batch(self, request_id, query, candidates: list[Candidate], *, international=False, foreign_only=False):
+    def new_batch(self, request_id, query, candidates: list[Candidate], *, international=False, foreign_only=False,
+                  news_report=None):
         with self.transaction() as db:
             existing = db.execute("SELECT id FROM batches WHERE request_id=?", (request_id,)).fetchone()
             if existing:
@@ -154,7 +162,7 @@ class EditorialStore:
                     if event["state"] == "deferred" and event["eligible_from"] <= batch:
                         available[event["id"]] = -1
                     elif event["state"] == "new":
-                        available.setdefault(event["id"], int(event["offered_in"] is not None))
+                        available.setdefault(event["id"], 0 if candidate.resonance else int(event["offered_in"] is not None))
                     continue
                 db.execute(
                     "INSERT OR IGNORE INTO events(url_key,url,title) VALUES (?,?,?)",
@@ -183,6 +191,11 @@ class EditorialStore:
                     (batch, event_id),
                 )
                 db.execute("INSERT INTO batch_events VALUES (?,?,?)", (batch, event_id, place))
+            if news_report:
+                selection = [json.loads(db.execute("SELECT payload FROM news_cards WHERE event_id=?", (event_id,))
+                                        .fetchone()["payload"])["url"] for event_id in selected]
+                report = {**news_report, "selection": selection, "selected_event_ids": selected}
+                db.execute("INSERT INTO news_runs VALUES (?,?)", (batch, json.dumps(report, ensure_ascii=False)))
             return batch
 
     @staticmethod

@@ -1,4 +1,5 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from email.utils import formatdate
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,9 +9,12 @@ import unittest
 from unittest.mock import patch
 
 from editorial_assistant.collectors.base import Candidate, NewsArticle
+from editorial_assistant.collectors.article import ArticleUnavailable
+from editorial_assistant.collectors.gdelt import parse_growth
+from editorial_assistant.editorial.resonance import growth_points, trends_change
 from editorial_assistant.collectors.experts import ExpertFeed
 from editorial_assistant.collectors.serpapi import SerpApiSearch
-from editorial_assistant.collectors.yandex import SearchError, SearchRateLimited
+from editorial_assistant.collectors.yandex import SearchError
 from editorial_assistant.editorial.news import ForeignWebSearch, InternationalNews
 from editorial_assistant.editorial.store import EditorialStore
 from editorial_assistant.telegram.bot import EditorBot
@@ -19,22 +23,55 @@ from test_telegram_bot import FakeTelegram, ImmediateExecutor
 
 
 TOPIC = "этикет в самолёте"
-TODAY = date.today().isoformat()
+TODAY = datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()
 
 
 class NewsFixture:
     def __init__(self):
         self.requests = []
+        self.web_requests = []
 
     def news(self, query, language, country, days):
         self.requests.append((query, language, country, days))
         return {
-            "en": [NewsArticle("https://example.com/a", "Middle seat armrests", "Air News", TODAY),
+            "en": [NewsArticle("https://example.com/a", "Middle seat armrests", "Air News", TODAY, story_token="coverage"),
                    NewsArticle("https://example.org/a", "Airplane headphones controversy", "Travel News", TODAY),
                    NewsArticle("https://example.ru/r", "Третий случай", "Russian News", TODAY)],
-            "fr": [NewsArticle("https://example.fr/a", "Les accoudoirs en avion", "Journal", TODAY)],
+            "fr": [NewsArticle("https://example.fr/a", "Les accoudoirs en avion", "Journal", TODAY),
+                   NewsArticle("https://another.fr/a", "Casque en avion", "France News", TODAY)],
             "es": [NewsArticle("https://example.es/a", "Una copia del artículo", "Revista", TODAY)],
-        }[language]
+        }.get(language, [])
+
+    def web_news(self, query, language, country, days):
+        self.web_requests.append((query, language, country, days))
+        return []
+
+    def dated_news(self, query, language, country, days):
+        return []
+
+    def rising_queries(self, query, days):
+        return []
+
+    def full_coverage(self, token, language, country, days):
+        assert token == "coverage"
+        return []
+
+    def trends(self, query, days):
+        return [{"date": TODAY, "values": [{"extracted_value": 42}]}]
+
+
+class ArticleFixture:
+    def load(self, url):
+        return f"Verified independent report about the event from {url}. The video had 120,000 views."
+
+
+class GdeltFixture:
+    def article_list(self, query, days):
+        return []
+
+    def growth(self, query, now):
+        return {"previous": 10, "current": 20, "url": "https://example.net/metric",
+                "start": "start", "middle": "middle", "end": "end", "observed_at": now.isoformat()}
 
 
 class ModelsFixture:
@@ -43,42 +80,53 @@ class ModelsFixture:
 
     def complete(self, role, instruction, material):
         data = json.loads(material)
-        if "languages" in data:
+        if "editions" in data:
             assert data["topic"] == TOPIC
-            return json.dumps({"en": "airplane etiquette", "fr": "politesse en avion", "es": "etiqueta en el avión"})
+            return json.dumps([{"direction": f"Direction {i}", "query": f"query {i}",
+                                "language": language, "country": country}
+                               for i, (language, country) in enumerate(data["editions"])])
+        if "sources" in data:
+            sources = []
+            armrest = "подлокотниках" in data["event"]
+            for item in data["sources"]:
+                if not item["text"]:
+                    continue
+                url = item["url"]
+                sources.append({"id": item["id"], "kind": "copy" if url == "https://example.es/a" else "reporting",
+                                "group": url, "witness": url, "market": "FR" if url.endswith(".fr/a") else "US"})
+            metrics = [{"id": sources[0]["id"], "kind": "views", "value": 120000,
+                        "quote": "The video had 120,000 views.", "platform": "YouTube"}] if armrest and sources else []
+            return json.dumps({"status": "verified", "title": data["event"],
+                               "summary": "В салоне вновь обсуждают нормы поведения.",
+                               "angle": "Как договориться с другим пассажиром?",
+                               "russian_query": "рейс спор подлокотники" if armrest else "рейс спор наушники",
+                               "place": "Франция", "event_on": TODAY, "new_on": TODAY, "fresh_ids": [0],
+                               "archive_match": False, "value": 25, "quality": "Два самостоятельных репортажа.",
+                               "sources": sources, "metrics": metrics})
         if "articles" in data:
+            if "event" in data:
+                urls = ("https://example.com/a", "https://example.fr/a", "https://example.es/a") if "подлокотниках" in data["event"] else (
+                    "https://example.org/a", "https://another.fr/a")
+                return json.dumps([item["id"] for url in urls for item in data["articles"] if item["url"] == url])
             self.articles = data["articles"]
             ids = {article["url"]: article["id"] for article in self.articles}
-            if data["mode"] == "experts":
+            if data.get("mode") == "experts":
                 return json.dumps([{
                     "title": "Эксперт о подлокотниках", "summary": "Автор разбирает спор о месте в самолёте.",
                     "angle": "Как договориться о подлокотнике?", "russian_query": "эксперт подлокотники самолёт",
                     "items": [0], "independent": [0],
                 }])
-            return json.dumps([{
-                "title": "Спор о подлокотниках в самолёте", "summary": "В салоне вновь обсуждают среднее кресло.",
-                "angle": "Как договориться о подлокотнике?", "russian_query": "рейс среднее кресло подлокотники",
-                "items": [ids[url] for url in ("https://example.com/a", "https://example.fr/a", "https://example.es/a")],
-                "independent": [ids[url] for url in ("https://example.com/a", "https://example.fr/a")],
-            }, {
-                "title": "Пассажиры спорят о наушниках", "summary": "Пассажиры обсуждают громкий звук в салоне.",
-                "angle": "Как попросить выключить звук?", "russian_query": "рейс спор наушники",
-                "items": [ids["https://example.org/a"]], "independent": [ids["https://example.org/a"]],
-            }])
+            clusters = []
+            for title, urls in (("Спор о подлокотниках в самолёте", (
+                    "https://example.com/a", "https://example.fr/a", "https://example.es/a")),
+                                ("Пассажиры спорят о наушниках", ("https://example.org/a", "https://another.fr/a"))):
+                clusters.append({"title": title, "items": [ids[url] for url in urls],
+                                 "local_query": "controverse avion", "language": "fr", "country": "fr",
+                                 "english_query": "plane controversy", "entity_query": urls[0],
+                                 "social_query": "flight controversy views"})
+            return json.dumps(clusters)
         return json.dumps({key: [entry["id"] for entry in card["search_results"]
                                  if card["title"] == "Пассажиры спорят о наушниках"] for key, card in data.items()})
-
-
-class YandexFixture:
-    def __init__(self):
-        self.queries = []
-
-    def collect(self, query, *, freshness_days):
-        self.queries.append((query, freshness_days))
-        if "наушники" in query:
-            return [Candidate("https://example.ru/1", "Спор о наушниках на том же рейсе"),
-                    Candidate("https://example.com/2", "В РФ рассказали о споре на рейсе")]
-        return [Candidate("https://example.ru/other", "Спор о багаже на другом рейсе")]
 
 
 class InternationalNewsTest(unittest.TestCase):
@@ -86,8 +134,9 @@ class InternationalNewsTest(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.google, self.yandex, self.models = NewsFixture(), YandexFixture(), ModelsFixture()
-        self.search = InternationalNews(self.google, self.yandex, self.models, self.root / "experts.json")
+        self.google, self.models = NewsFixture(), ModelsFixture()
+        self.search = InternationalNews(self.google, self.models, self.root / "experts.json",
+                                        article_loader=ArticleFixture(), gdelt=GdeltFixture())
 
     def test_telegram_airplane_etiquette_and_deferred_group(self):
         store = EditorialStore(self.root / "bot.sqlite3")
@@ -99,28 +148,85 @@ class InternationalNewsTest(unittest.TestCase):
         update = {"update_id": 1, "message": {"chat": {"id": 42, "type": "private"},
                                                "from": {"id": 42}, "text": f"/news {TOPIC}"}}
         bot.handle(update)
-        self.assertEqual({call[1] for call in self.google.requests}, {"en", "fr", "es"})
-        self.assertTrue(all(window == 180 for _, window in self.yandex.queries))
+        self.assertEqual({call[1:3] for call in self.google.requests},
+                         {("en", "us"), ("en", "gb"), ("fr", "fr"), ("es", "es"), ("ja", "jp")})
+        self.assertTrue(all(call[3] == 7 for call in self.google.requests))
+        self.assertTrue(self.google.web_requests)
         self.assertNotIn("https://example.ru/r", [item["url"] for item in self.models.articles])
-        self.assertIn("Исключены сюжеты", "\n".join(message[1] for message in telegram.messages))
-        card_text = telegram.messages[-1][1]
+        self.assertNotIn("российские упоминания", "\n".join(message[1] for message in telegram.messages))
+        card_text = next(message[1] for message in telegram.messages if "Спор о подлокотниках в самолёте" in message[1] and message[2])
         self.assertIn("Спор о подлокотниках в самолёте", card_text)
-        self.assertIn("после объединения перепечаток — 2", card_text)
-        self.assertIn("совпадений в проверенной выдаче не найдено", card_text)
-        event, = store.latest()
+        self.assertIn("Изданий с собственным текстом: 2", card_text)
+        self.assertIn("Рейтинг: 76.2%", card_text)
+        self.assertIn("Выбрать", [button["text"] for row in telegram.messages[-1][2] for button in row])
+        self.assertNotIn("Яндекс", card_text)
+        event = store.latest()[0]
         store.decide(event["id"], event["stamp"], "deferred")
         store.new_batch(2, "старый поиск", [Candidate("https://example.net/regular", "Общий поиск")])
         self.assertEqual(store.latest()[0]["title"], "Общий поиск")
         bot.handle({**update, "update_id": 3})
         self.assertEqual(store.latest()[0]["id"], event["id"])
         self.assertEqual(len(store.news_card(event["id"]).related), 3)
+        batch = store.latest()[0]
+        report = EditorialStore(self.root / "bot.sqlite3").news_run(batch["offered_in"])
+        self.assertEqual(report["selection"], ["https://example.com/a", "https://example.org/a"])
+        self.assertEqual(report["run"]["timezone"], "Europe/Moscow")
+        self.assertTrue(any(query["provider"] == "Google News Full Coverage" for query in report["queries"]))
 
     def test_popular_and_archive_filter(self):
         result = self.search.collect(TOPIC, "popular")
-        self.assertEqual(len(result.cards), 1)
-        self.assertEqual(len(self.yandex.queries), 1)
+        self.assertEqual(len(result.cards), 2)
+        self.assertFalse(any(query["provider"] == "Яндекс" for query in result.report["queries"]))
         archive = [{"title": "Другой заголовок", "urls": ["https://example.fr/a?utm_source=test"]}]
-        self.assertEqual(self.search.collect(TOPIC, "popular", archive).cards, [])
+        self.assertEqual([card.url for card in self.search.collect(TOPIC, "popular", archive).cards], ["https://example.org/a"])
+
+    def test_common_rating_excludes_missing_metrics_for_every_candidate(self):
+        with patch.object(
+                self.search.gdelt, "growth", side_effect=[GdeltFixture().growth("", datetime.now(timezone.utc)),
+                                                        SearchError("GDELT недоступен")]):
+            cards = self.search.collect(TOPIC, "popular").cards
+        self.assertEqual(len(cards), 2)
+        self.assertEqual([card.resonance["score"]["denominator"] for card in cards], [60, 60])
+        self.assertEqual(cards[0].resonance["points"]["interest"], 15)
+        self.assertIsNone(cards[1].resonance["points"]["interest"])
+        self.assertEqual(cards[0].resonance["score"]["excluded_from_comparison"], ["growth", "interest"])
+        self.assertTrue(cards[0].resonance["score"]["preliminary"])
+
+    def test_unavailable_report_is_reserved_even_with_a_copy(self):
+        load = ArticleFixture().load
+        def inaccessible(url):
+            if url == "https://example.fr/a":
+                raise ArticleUnavailable("Недоступно")
+            return load(url)
+        with patch.object(self.search.article_loader, "load", side_effect=inaccessible):
+            result = self.search.collect(TOPIC, "news")
+        self.assertEqual([card.url for card in result.cards], ["https://example.org/a"])
+        first = result.report["events"][0]
+        self.assertEqual(first["status"], "reserve")
+        self.assertEqual(first["unavailable"], ["https://example.fr/a"])
+        self.assertIn("самостоятельных", first["reason"])
+
+    def test_gdelt_requires_complete_comparable_intervals(self):
+        start = datetime(2026, 12, 19, tzinfo=timezone.utc)
+        middle = start + timedelta(hours=24)
+        end = start + timedelta(hours=48)
+        points = [{"date": (start + timedelta(hours=hour)).strftime("%Y%m%dT%H%M%SZ"),
+                   "value": 1 if hour < 24 else 3} for hour in range(48)]
+        raw = {"timeline": [{"series": "Article Count", "data": points}]}
+        result = parse_growth(raw, start, middle, end, "https://example.net/metric", end)
+        self.assertEqual((result["previous"], result["current"]), (24, 72))
+        self.assertEqual(growth_points(result), 20)
+        self.assertEqual(growth_points({"previous": 0, "current": 2}), 5)
+        points.pop(0)
+        with self.assertRaises(SearchError):
+            parse_growth(raw, start, middle, end, "https://example.net/metric", end)
+
+    def test_trends_change_requires_regular_complete_points(self):
+        points = [{"timestamp": str(hour * 3600), "value": 20 if hour < 24 else 60}
+                  for hour in range(48)]
+        self.assertEqual(trends_change(points), {"previous": 20, "current": 60})
+        points[5]["partial"] = True
+        self.assertIsNone(trends_change(points))
 
     def test_ordinary_google_search_translates_filters_and_persists_annotations(self):
         class Search:
@@ -168,20 +274,13 @@ class InternationalNewsTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in store.latest()], [event["id"]])
         self.assertEqual(store.event(old["id"])["state"], "deferred")
 
-    def test_missing_yandex_evidence_is_not_a_clean_card(self):
-        with patch.object(self.yandex, "collect", side_effect=SearchError("Сервис недоступен.")):
-            with self.assertRaisesRegex(SearchError, "Яндекс не смог"):
-                self.search.collect(TOPIC, "news")
-
-    @patch("editorial_assistant.editorial.news.sleep")
-    def test_yandex_rate_limit_retries_once(self, wait):
-        with patch.object(self.yandex, "collect", side_effect=[SearchRateLimited(), []]) as lookup:
-            self.assertEqual(len(self.search.collect(TOPIC, "popular").cards), 1)
-        self.assertEqual(lookup.call_count, 2)
-        wait.assert_called_once()
+    def test_news_does_not_depend_on_russian_search(self):
+        result = self.search.collect(TOPIC, "news")
+        self.assertEqual(len(result.cards), 2)
+        self.assertFalse(any(query["provider"] == "Яндекс" for query in result.report["queries"]))
 
     @patch("editorial_assistant.collectors.experts.api_opener")
-    def test_expert_feed_and_russian_card(self, opener):
+    def test_expert_feed_and_archive(self, opener):
         published = formatdate(time(), usegmt=True)
         xml = f"""<rss><channel><item><title>Airplane etiquette</title>
             <link>https://example.net/etiquette</link><pubDate>{published}</pubDate>
@@ -195,6 +294,7 @@ class InternationalNewsTest(unittest.TestCase):
         self.assertEqual([card.title for card in result.cards], ["Эксперт о подлокотниках"])
         self.assertEqual([card.source for card in result.cards], ["Test Expert"])
         self.assertEqual(self.google.requests, [])
+        self.assertEqual(self.search.collect(TOPIC, "experts", [{"title": "Эксперт о подлокотниках", "urls": ["https://example.net/etiquette"]}]).cards, [])
 
     @patch("editorial_assistant.collectors.serpapi.api_opener")
     def test_google_news_group_and_freshness(self, opener):

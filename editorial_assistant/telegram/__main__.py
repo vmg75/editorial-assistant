@@ -75,17 +75,14 @@ def main():
         load_env(args.env_file)
         collectors = search_collectors()
         experts_path = args.models.with_name("experts.json")
-        international = (InternationalNews(collectors.get("google"), collectors["yandex"], models,
+        international = InternationalNews(collectors.get("google"), models,
                                            experts_path if experts_path.is_file() else Path("examples/experts.json"),
                                            expert_proxy=os.environ.get("EDITORIAL_SEARCH_SOCKS_PROXY", ""),
                                            locales=os.environ.get("EDITORIAL_NEWS_EDITIONS", ""))
-                         if "yandex" in collectors else None)
         if args.preview_news:
             mode, topic = args.preview_news
             if mode not in NEWS_LABELS or not topic.strip() or len(topic) > 330:
                 raise ValueError("Укажи режим news, experts или popular и тему до 330 символов.")
-            if not international:
-                raise SearchError("Для проверки российских упоминаний нужны настройки Яндекс Search API.")
             result = international.collect(topic, mode)
             for notice in result.notices:
                 print(notice)

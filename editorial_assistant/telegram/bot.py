@@ -16,10 +16,10 @@ LOGGER = logging.getLogger(__name__)
 FIELD_LABELS = {"title": "Заголовок", "slug": "Адрес", "summary": "Анонс", "body": "Статья", "content": "Пост"}
 HELP = (
     "Редакционный помощник\n\n"
-    "/search [тема] — запустить поиск\n"
-    "/news [тема] — зарубежные новости\n"
+    "/news [тема] — найти резонансные зарубежные новости\n"
+    "/search [тема] — поиск отдельных публикаций\n"
     "/experts [тема] — посты экспертов\n"
-    "/popular [тема] — широко освещаемые события\n"
+    "/popular [тема] — резонансные события\n"
     "/add https://… — добавить ссылку вручную\n"
     "/latest — открыть текущую подборку\n"
     "/drafts — черновики, версии и согласованные выпуски\n"
@@ -107,14 +107,33 @@ class EditorBot:
             self._receive_reply(editor, reply_to, pending, text)
 
     def _menu(self, editor):
-        self._send(editor, HELP, [
+        options = [
             ("Запустить поиск", {"kind": "search"}), ("Подборка", {"kind": "latest"}),
             ("Черновики", {"kind": "drafts"}),
-        ])
+        ]
+        if self.international_news:
+            options.insert(0, ("Найти резонансные новости", {"kind": "news"}))
+        self._send(editor, HELP, options)
 
     def _send(self, editor, text, options=()):
         keyboard = self.store.buttons(editor, options) if options else None
-        self.telegram.message(editor, text, keyboard)
+        chunks = self._message_parts(text)
+        for part in chunks[:-1]:
+            self.telegram.message(editor, part)
+        self.telegram.message(editor, chunks[-1], keyboard)
+
+    @staticmethod
+    def _message_parts(text):
+        chunks = []
+        current = ""
+        for line in text.splitlines():
+            for start in range(0, max(1, len(line)), 3000):
+                part = line[start:start + 3000]
+                if len(current) + len(part) + 1 > 3000:
+                    chunks.append(current)
+                    current = ""
+                current = current + "\n" + part if current else part
+        return [*chunks, current]
 
     def _start_search(self, editor, query, request_id):
         if len(query) > 330:
@@ -135,7 +154,7 @@ class EditorBot:
 
     def _start_news(self, editor, topic, mode, request_id):
         if not self.international_news:
-            raise SearchError("Для проверки российских упоминаний нужны настройки Яндекс Search API.")
+            raise SearchError("Международный поиск не настроен.")
         if len(topic) > 330:
             raise ValueError("Сократи тему до 330 символов.")
 
@@ -145,12 +164,12 @@ class EditorBot:
                 self._cards(editor, prior[0]["id"])
                 return
             result = self.international_news.collect(topic, mode, self.store.news_archive())
-            batch = self.store.new_batch(request_id, topic, result.cards, international=True)
+            batch = self.store.new_batch(request_id, topic, result.cards, international=True, news_report=result.report)
             for notice in result.notices:
-                self.telegram.message(editor, notice[:1000])
+                self._send(editor, notice if result.report else notice[:1000])
             self._cards(editor, batch)
 
-        self._background(editor, "search", f"{NEWS_LABELS[mode]}. Ищу и проверяю российские упоминания.", run)
+        self._background(editor, "search", f"{NEWS_LABELS[mode]}. Ищу события, проверяю источники и архив редакции.", run)
 
     def _background(self, editor, key, notice, action):
         with self.lock:
@@ -207,7 +226,7 @@ class EditorBot:
     def _cards(self, editor, batch=None):
         events = self.store.latest(batch)
         if not events:
-            self.telegram.message(editor, "В текущей подборке нет открытых карточек. /search запускает новый поиск.")
+            self.telegram.message(editor, "В текущей подборке нет открытых карточек. /news или /search запускает новый поиск.")
         for event in events:
             self._card(editor, event)
 
@@ -216,6 +235,8 @@ class EditorBot:
         title = event["title"][:400]
         status = "Справка редактора сохранена." if facts else "Источник и факты требуют проверки."
         card = self.store.news_card(event["id"])
+        if card and card.resonance and not facts:
+            status = "Предварительная проверка источников выполнена. Выбери сюжет для подготовки справки."
         annotation = self.store.search_annotation(event["id"]) if not card else ""
         body = describe_card(card) if card else f"{title}\n{annotation or 'Описание в поисковой выдаче недоступно.'}\n{event['url']}"
         self._send(editor, f"#{event['id']} · {body}\n\n{status}", [
@@ -245,6 +266,9 @@ class EditorBot:
         kind = action["kind"]
         if kind == "search":
             self._start_search(editor, self.default_query, request_id)
+            return
+        if kind == "news":
+            self._start_news(editor, self.default_query, "news", request_id)
             return
         if kind in {"latest", "drafts"}:
             (self._cards if kind == "latest" else self._drafts)(editor)
