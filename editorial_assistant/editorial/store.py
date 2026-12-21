@@ -110,14 +110,24 @@ class EditorialStore:
         rows = self.query("SELECT annotation FROM search_cards WHERE event_id=?", (event_id,))
         return rows[0]["annotation"] if rows else ""
 
+    def search_is_foreign(self, event_id):
+        rows = self.query("SELECT foreign_selected FROM search_cards WHERE event_id=?", (event_id,))
+        return bool(rows and rows[0]["foreign_selected"])
+
     def news_archive(self):
         rows = self.query(
-            """SELECT events.url, events.title, news_cards.payload FROM events
+            """SELECT events.url, events.title, news_cards.payload, drafts.release FROM events
                LEFT JOIN news_cards ON news_cards.event_id=events.id
+               LEFT JOIN drafts ON drafts.event_id=events.id AND drafts.version=events.version
                WHERE events.state='approved' ORDER BY events.id DESC LIMIT 100"""
         )
-        return [{"title": row["title"], "urls": json.loads(row["payload"])["related"]
-                 if row["payload"] else [row["url"]]} for row in rows]
+        archive = []
+        for row in rows:
+            urls = json.loads(row["payload"])["related"] if row["payload"] else [row["url"]]
+            if row["release"]:
+                urls.append(json.loads(row["release"])["source"]["url"])
+            archive.append({"title": row["title"], "urls": list(dict.fromkeys(urls))})
+        return archive
 
     def new_batch(self, request_id, query, candidates: list[Candidate], *, international=False, foreign_only=False):
         with self.transaction() as db:

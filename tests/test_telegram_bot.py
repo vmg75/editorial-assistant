@@ -10,6 +10,7 @@ from editorial_assistant.collectors.base import Candidate
 from editorial_assistant.collectors.article import ArticleUnavailable
 from editorial_assistant.collectors.yandex import YandexSearch
 from editorial_assistant.editorial.orchestrator import Orchestrator
+from editorial_assistant.editorial.source import AlternativeSource
 from editorial_assistant.editorial.store import EditorialStore
 from editorial_assistant.models.routing import ModelChoice, Models
 from editorial_assistant.telegram.bot import EditorBot
@@ -215,6 +216,36 @@ class BotTest(unittest.TestCase):
         self.assertIn("устарела", self.telegram.messages[-1][1])
         self.assertEqual(self.store.event(2)["version"], 2)
         self.assertFalse(self.store.query("SELECT * FROM deliveries"))
+
+    def test_unavailable_source_uses_verified_alternative_and_keeps_provenance(self):
+        self.send("/search")
+        self.click("Выбрать")
+        original = self.store.event(2)
+        with patch.object(self.bot.article_loader, "load", side_effect=ArticleUnavailable("Недоступно")):
+            with patch.object(self.bot, "alternative_sources") as alternatives:
+                alternatives.find.return_value = AlternativeSource(
+                    Candidate("https://other.example.org/same", "Другой источник"), "Загруженный текст", "Совпадает цитата.",
+                )
+                self.click("Telegram")
+        draft = self.store.draft(2, 1)
+        self.assertEqual(draft.release["source"]["url"], "https://other.example.org/same")
+        self.assertEqual(draft.release["source"]["original_url"], original["url"])
+        self.assertEqual(self.writer.requests[-1][1]["source_url"], "https://other.example.org/same")
+        self.assertIn("Исходная ссылка подборки", "\n".join(item[1] for item in self.telegram.messages))
+        self.assertEqual(self.store.event(2)["state"], "draft")
+
+    def test_unavailable_source_without_matching_alternative_keeps_event_open(self):
+        self.send("/search")
+        self.click("Выбрать")
+        with patch.object(self.bot.article_loader, "load", side_effect=ArticleUnavailable("Недоступно")):
+            with patch.object(self.bot, "alternative_sources") as alternatives:
+                alternatives.find.return_value = None
+                self.click("Telegram")
+        self.assertEqual(self.store.event(2)["state"], "new")
+        self.assertEqual(self.store.event(2)["version"], 0)
+        self.assertFalse(self.writer.requests)
+        self.assertIn("Выпуск не создан", self.telegram.messages[-1][1])
+        self.assertTrue(self.telegram.button("Уточнить факты"))
 
     def test_refresh_legacy_brief_uses_saved_source_if_live_page_unavailable(self):
         self.send("/search")

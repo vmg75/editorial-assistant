@@ -29,7 +29,8 @@ HELP = (
 
 
 class EditorBot:
-    def __init__(self, telegram, store, workflow, collectors, editors, default_query, *, international_news=None, article_loader=None):
+    def __init__(self, telegram, store, workflow, collectors, editors, default_query, *, international_news=None,
+                 article_loader=None, alternative_sources=None):
         self.telegram = telegram
         self.store = store
         self.workflow = workflow
@@ -38,6 +39,7 @@ class EditorBot:
         self.default_query = default_query
         self.international_news = international_news
         self.article_loader = article_loader or ArticleLoader()
+        self.alternative_sources = alternative_sources
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.running = set()
         self.lock = Lock()
@@ -298,7 +300,8 @@ class EditorBot:
                 return f"Факты редактора\n{facts}", "editor_facts"
             else:
                 raise
-        brief = self.workflow.analyze(source, excerpt)
+        source_data = {key: source[key] for key in ("title", "url", "published_at") if key in source}
+        brief = self.workflow.analyze(source_data, excerpt)
         if facts:
             brief += f"\n\nФакты редактора\n{facts}"
         return brief, source_kind
@@ -307,7 +310,38 @@ class EditorBot:
         def run():
             card = self.store.news_card(event["id"])
             source = {"title": event["title"], "url": card.url if card else event["url"], "published_at": None}
-            brief, _ = self._research_brief(source, event["facts"])
+            try:
+                brief, source_kind = self._research_brief(source, event["facts"])
+            except ArticleUnavailable as error:
+                replacement = None
+                if self.alternative_sources:
+                    self.telegram.message(editor, f"Не удалось прочитать исходный материал. Ищу доступный источник о том же событии.\n{source['url']}")
+                    try:
+                        replacement = self.alternative_sources.find(
+                            source, card.summary if card else self.store.search_annotation(event["id"]),
+                            card.related if card else (),
+                            foreign_only=bool(card) or self.store.search_is_foreign(event["id"]), loader=self.article_loader,
+                        )
+                    except (SearchError, ModelError) as search_error:
+                        self.telegram.message(editor, f"Повторный поиск не завершился: {search_error}")
+                if replacement is None:
+                    self._send(editor, f"{error}\nНе удалось получить доступный текст о том же событии. Пришли подтверждённые факты "
+                               "или добавь другую ссылку через /add. Выпуск не создан.", [
+                                   self._option(event, "Уточнить факты", "facts"),
+                                   self._option(event, "Повторить выбор площадок", "pick"),
+                               ])
+                    return
+                original = source
+                source = {"title": replacement.candidate.title or original["title"],
+                          "url": replacement.candidate.url, "published_at": None}
+                brief = self.workflow.analyze(source, replacement.excerpt)
+                source.update(original_url=original["url"], original_title=original["title"],
+                              replacement_reason=replacement.reason)
+                source_kind = "alternative_article"
+                self.telegram.message(editor, f"Использую доступный источник о том же событии.\nИсходная ссылка: "
+                                      f"{original['url']}\nИсточник текста: {source['url']}\n{replacement.reason}")
+            if source_kind == "editor_facts":
+                self.telegram.message(editor, "Источник не загрузился. Для черновика использованы подтверждённые факты редактора.")
             draft = self.workflow.prepare({
                 "schema_version": "editorial-release/v1", "event_id": str(event["id"]),
                 "source": source, "preset": preset,
@@ -324,7 +358,13 @@ class EditorBot:
     def _preview(self, editor, event, version=None):
         version = event["version"] if version is None else version
         draft = self.store.draft(event["id"], version)
-        self.telegram.message(editor, f"#{event['id']} · Выпуск v{version}\n{draft.release['source']['url']}")
+        source = draft.release["source"]
+        heading = f"#{event['id']} · Выпуск v{version}\n{source['url']}"
+        if source.get("original_url"):
+            heading += f"\nИсходная ссылка подборки: {source['original_url']}\nТекст подготовлен по другому источнику."
+            if source.get("replacement_reason"):
+                heading += "\n" + source["replacement_reason"]
+        self.telegram.message(editor, heading)
         for channel, material in draft.release["materials"].items():
             title = self.workflow.channels["channels"].get(channel, {}).get("label", channel)
             self._text(editor, "\n\n".join([title, *(

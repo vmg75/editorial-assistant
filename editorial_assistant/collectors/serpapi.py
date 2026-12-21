@@ -16,16 +16,17 @@ class SerpApiSearch:
         self.country = "us" if country.lower() == "ru" else country.lower()
         self.proxy = proxy
 
-    def collect(self, query: str) -> list[Candidate]:
+    def collect(self, query: str, *, freshness_days: int | None = 14) -> list[Candidate]:
         today = date.today()
-        since = today - timedelta(days=14)
         parameters = {
             "engine": "google", "q": query, "api_key": self.api_key,
             "hl": self.language, "gl": self.country,
             "lr": f"lang_{self.language.split('-')[0]}",
-            "tbs": f"cdr:1,cd_min:{since:%m/%d/%Y},cd_max:{today:%m/%d/%Y}",
             "num": 20,
         }
+        if freshness_days is not None:
+            since = today - timedelta(days=freshness_days)
+            parameters["tbs"] = f"cdr:1,cd_min:{since:%m/%d/%Y},cd_max:{today:%m/%d/%Y}"
         items = self._results(parameters, "organic_results")
         return [Candidate(item["link"], item.get("title", ""),
                           annotation=item.get("snippet", "")[:500] if isinstance(item.get("snippet"), str) else "") for item in items

@@ -11,6 +11,7 @@ from ..configure import load_models
 from ..editorial.news import ForeignWebSearch, InternationalNews, NEWS_LABELS, describe_card
 from ..editorial.orchestrator import Orchestrator
 from ..editorial.profile import load_guidance
+from ..editorial.source import AlternativeSources
 from ..editorial.store import EditorialStore
 from ..models.base import ModelError
 from .api import Telegram, TelegramError
@@ -128,6 +129,7 @@ def main():
             telegram, store, workflow, {search_provider: search}, editors,
             os.environ.get("EDITORIAL_SEARCH_QUERY", "новости правила этикета поведение общественные места"),
             international_news=international,
+            alternative_sources=AlternativeSources(collectors.get("google"), collectors.get("yandex"), models),
         )
         try:
             poll(bot, telegram)

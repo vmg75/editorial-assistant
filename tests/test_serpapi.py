@@ -39,6 +39,13 @@ class SerpApiTests(unittest.TestCase):
         self.assertEqual((search.language, search.country), ("en", "us"))
 
     @patch("editorial_assistant.collectors.serpapi.api_opener")
+    def test_alternative_search_can_find_older_original(self, opener):
+        opener.return_value.open.return_value = Response(b'{"organic_results":[]}')
+        SerpApiSearch("test-key").collect("unique quote", freshness_days=None)
+        request = opener.return_value.open.call_args.args[0]
+        self.assertNotIn("tbs", parse_qs(urlsplit(request.full_url).query))
+
+    @patch("editorial_assistant.collectors.serpapi.api_opener")
     def test_error_hides_request_url_and_key(self, opener):
         opener.return_value.open.side_effect = HTTPError("https://example/?api_key=secret", 401, "", {}, None)
         with self.assertRaises(SearchError) as raised:
