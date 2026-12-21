@@ -120,12 +120,16 @@ class EditorBot:
 
         def run():
             prior = self.store.query("SELECT id FROM batches WHERE request_id=?", (request_id,))
+            foreign_only = tuple(self.collectors) == ("google",)
             batch = prior[0]["id"] if prior else self.store.new_batch(
                 request_id, query, collect_candidates(self.collectors, tuple(self.collectors), query),
+                foreign_only=foreign_only,
             )
             self._cards(editor, batch)
 
-        self._background(editor, "search", "Ищу материалы. Результат появится в этом чате.", run)
+        notice = "Google: ищу зарубежные материалы." if tuple(self.collectors) == ("google",) else (
+            "Яндекс: ищу материалы." if tuple(self.collectors) == ("yandex",) else "Ищу материалы.")
+        self._background(editor, "search", notice + " Результат появится в этом чате.", run)
 
     def _start_news(self, editor, topic, mode, request_id):
         if not self.international_news:
@@ -210,7 +214,8 @@ class EditorBot:
         title = event["title"][:400]
         status = "Справка редактора сохранена." if facts else "Источник и факты требуют проверки."
         card = self.store.news_card(event["id"])
-        body = describe_card(card) if card else f"{title}\n{event['url']}"
+        annotation = self.store.search_annotation(event["id"]) if not card else ""
+        body = describe_card(card) if card else f"{title}\n{annotation or 'Описание в поисковой выдаче недоступно.'}\n{event['url']}"
         self._send(editor, f"#{event['id']} · {body}\n\n{status}", [
             self._option(event, "Выбрать", "pick"),
             self._option(event, "Уточнить факты", "facts"),

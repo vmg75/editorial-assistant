@@ -12,8 +12,8 @@ from ..models.api import api_opener
 class SerpApiSearch:
     def __init__(self, api_key: str, *, language: str = "en", country: str = "us", proxy: str = ""):
         self.api_key = api_key
-        self.language = language
-        self.country = country
+        self.language = "en" if language.lower().split("-")[0] == "ru" else language.lower()
+        self.country = "us" if country.lower() == "ru" else country.lower()
         self.proxy = proxy
 
     def collect(self, query: str) -> list[Candidate]:
@@ -22,11 +22,13 @@ class SerpApiSearch:
         parameters = {
             "engine": "google", "q": query, "api_key": self.api_key,
             "hl": self.language, "gl": self.country,
+            "lr": f"lang_{self.language.split('-')[0]}",
             "tbs": f"cdr:1,cd_min:{since:%m/%d/%Y},cd_max:{today:%m/%d/%Y}",
             "num": 20,
         }
         items = self._results(parameters, "organic_results")
-        return [Candidate(item["link"], item.get("title", "")) for item in items
+        return [Candidate(item["link"], item.get("title", ""),
+                          annotation=item.get("snippet", "")[:500] if isinstance(item.get("snippet"), str) else "") for item in items
                 if isinstance(item.get("link"), str) and isinstance(item.get("title", ""), str)]
 
     def news(self, query: str, language: str, country: str, days: int) -> list[NewsArticle]:

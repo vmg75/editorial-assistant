@@ -8,7 +8,7 @@ from time import sleep
 from ..collectors.serpapi import SerpApiSearch
 from ..collectors.yandex import SearchError, YandexSearch
 from ..configure import load_models
-from ..editorial.news import InternationalNews, NEWS_LABELS, describe_card
+from ..editorial.news import ForeignWebSearch, InternationalNews, NEWS_LABELS, describe_card
 from ..editorial.orchestrator import Orchestrator
 from ..editorial.profile import load_guidance
 from ..editorial.store import EditorialStore
@@ -118,8 +118,14 @@ def main():
                 raise ValueError("EDITORIAL_BOT_ID должен быть положительным числом.")
             if telegram.call("getMe", {}).get("id") != int(expected_id):
                 raise ValueError("Токен принадлежит другому Telegram-боту.")
+        search = collectors[search_provider]
+        if search_provider == "google":
+            LOGGER.info("Поиск /search: Google, язык %s, регион %s, зарубежные источники.", search.language, search.country)
+            search = ForeignWebSearch(search, models)
+        else:
+            LOGGER.info("Поиск /search: Яндекс.")
         bot = EditorBot(
-            telegram, store, workflow, {search_provider: collectors[search_provider]}, editors,
+            telegram, store, workflow, {search_provider: search}, editors,
             os.environ.get("EDITORIAL_SEARCH_QUERY", "новости правила этикета поведение общественные места"),
             international_news=international,
         )

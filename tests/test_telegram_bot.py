@@ -258,12 +258,12 @@ class BotTest(unittest.TestCase):
     def test_yandex_adapter_uses_link_and_title_from_search_response(self):
         payload = {"rawData": base64.b64encode(
             b"<response><results><doc><url>https://example.org/news</url>"
-            b"<title>A <hlword>news</hlword> item</title></doc></results></response>"
+            b"<title>A <hlword>news</hlword> item</title><passages><passage>Short <hlword>news</hlword> summary.</passage></passages></doc></results></response>"
         ).decode()}
         with patch("editorial_assistant.collectors.yandex.build_opener") as opener:
             response = opener.return_value.open.return_value.__enter__.return_value
             response.read.return_value = json.dumps(payload).encode()
             results = YandexSearch("test-key", "folder").collect("topic")
-        self.assertEqual(results, [Candidate("https://example.org/news", "A news item")])
+        self.assertEqual(results, [Candidate("https://example.org/news", "A news item", annotation="Short news summary.")])
         request = opener.return_value.open.call_args.args[0]
         self.assertIn("topic date:>=", json.loads(request.data)["query"]["queryText"])

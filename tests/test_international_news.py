@@ -11,7 +11,7 @@ from editorial_assistant.collectors.base import Candidate, NewsArticle
 from editorial_assistant.collectors.experts import ExpertFeed
 from editorial_assistant.collectors.serpapi import SerpApiSearch
 from editorial_assistant.collectors.yandex import SearchError, SearchRateLimited
-from editorial_assistant.editorial.news import InternationalNews
+from editorial_assistant.editorial.news import ForeignWebSearch, InternationalNews
 from editorial_assistant.editorial.store import EditorialStore
 from editorial_assistant.telegram.bot import EditorBot
 from test_serpapi import Response
@@ -121,6 +121,52 @@ class InternationalNewsTest(unittest.TestCase):
         self.assertEqual(len(self.yandex.queries), 1)
         archive = [{"title": "Другой заголовок", "urls": ["https://example.fr/a?utm_source=test"]}]
         self.assertEqual(self.search.collect(TOPIC, "popular", archive).cards, [])
+
+    def test_ordinary_google_search_translates_filters_and_persists_annotations(self):
+        class Search:
+            language = "en"
+
+            def collect(self, query):
+                self.query = query
+                return [Candidate("https://example.ru/r", "Русская новость", annotation="Описание"),
+                        Candidate("https://example.com/ru", "Русскоязычная статья", annotation="Описание"),
+                        Candidate("https://example.com/r", "Russian publisher in English", annotation="Description"),
+                        Candidate("https://example.net/a", "Cabin etiquette", annotation="Advice about shared armrests")]
+
+        class Models:
+            def complete(self, role, instruction, data):
+                payload = json.loads(data)
+                if "language" in payload:
+                    return '{"query":"airplane etiquette"}'
+                assert [item["url"] for item in payload["results"]] == ["https://example.com/r", "https://example.net/a"]
+                assert payload["results"][1]["snippet"] == "Advice about shared armrests"
+                return json.dumps([{"id": 1, "title": "Этикет в салоне", "summary": "Советы о том, как делить подлокотник."}])
+
+        google = Search()
+        search = ForeignWebSearch(google, Models())
+        store = EditorialStore(self.root / "web.sqlite3")
+        store.new_batch(1, "old", [Candidate("https://example.ru/old", "Старая новость")])
+        old, = store.latest()
+        store.decide(old["id"], old["stamp"], "deferred")
+        telegram = FakeTelegram()
+        bot = EditorBot(telegram, store, None, {"google": search}, [42], TOPIC)
+        self.addCleanup(bot.close)
+        bot.executor.shutdown()
+        bot.executor = ImmediateExecutor()
+        self.assertEqual(store.latest(), [])
+        update = {"update_id": 2, "message": {"chat": {"id": 42, "type": "private"},
+                                               "from": {"id": 42}, "text": f"/search {TOPIC}"}}
+        bot.handle(update)
+        self.assertEqual(google.query, "airplane etiquette")
+        event, = store.latest()
+        self.assertEqual(event["url"], "https://example.net/a")
+        self.assertIn("Советы о том, как делить подлокотник.", telegram.messages[-1][1])
+        self.assertEqual(EditorialStore(self.root / "web.sqlite3").search_annotation(event["id"]),
+                         "Советы о том, как делить подлокотник.")
+        store.decide(event["id"], event["stamp"], "deferred")
+        bot.handle({**update, "update_id": 3})
+        self.assertEqual([item["id"] for item in store.latest()], [event["id"]])
+        self.assertEqual(store.event(old["id"])["state"], "deferred")
 
     def test_missing_yandex_evidence_is_not_a_clean_card(self):
         with patch.object(self.yandex, "collect", side_effect=SearchError("Сервис недоступен.")):

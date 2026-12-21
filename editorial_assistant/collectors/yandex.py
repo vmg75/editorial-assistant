@@ -58,7 +58,9 @@ class YandexSearch:
         if error is not None and error.get("code") != "15":
             raise SearchError("Поисковик вернул ошибку запроса.")
         return [
-            Candidate(doc.findtext("url", "").strip(), "".join(title.itertext()).strip())
+            Candidate(doc.findtext("url", "").strip(), "".join(title.itertext()).strip(),
+                      annotation=" ".join("".join(passage.itertext()).strip()
+                                          for passage in doc.findall(".//passage"))[:500])
             for doc in root.findall(".//doc")
             if (title := doc.find("title")) is not None
         ]

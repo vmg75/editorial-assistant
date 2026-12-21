@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS batch_events (
 CREATE TABLE IF NOT EXISTS news_cards (
     event_id INTEGER PRIMARY KEY REFERENCES events(id), payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS search_cards (
+    event_id INTEGER PRIMARY KEY REFERENCES events(id), annotation TEXT NOT NULL,
+    foreign_selected INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS news_sources (
     url_key TEXT PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id)
 );
@@ -102,6 +106,10 @@ class EditorialStore:
         rows = self.query("SELECT payload FROM news_cards WHERE event_id=?", (event_id,))
         return NewsCard(**json.loads(rows[0]["payload"])) if rows else None
 
+    def search_annotation(self, event_id):
+        rows = self.query("SELECT annotation FROM search_cards WHERE event_id=?", (event_id,))
+        return rows[0]["annotation"] if rows else ""
+
     def news_archive(self):
         rows = self.query(
             """SELECT events.url, events.title, news_cards.payload FROM events
@@ -111,7 +119,7 @@ class EditorialStore:
         return [{"title": row["title"], "urls": json.loads(row["payload"])["related"]
                  if row["payload"] else [row["url"]]} for row in rows]
 
-    def new_batch(self, request_id, query, candidates: list[Candidate], *, international=False):
+    def new_batch(self, request_id, query, candidates: list[Candidate], *, international=False, foreign_only=False):
         with self.transaction() as db:
             existing = db.execute("SELECT id FROM batches WHERE request_id=?", (request_id,)).fetchone()
             if existing:
@@ -122,7 +130,8 @@ class EditorialStore:
             deferred = db.execute(
                 """SELECT id FROM events WHERE state='deferred' AND eligible_from<=?
                    AND NOT EXISTS (SELECT 1 FROM news_cards WHERE event_id=events.id)
-                   ORDER BY eligible_from, id LIMIT 3""", (batch,),
+                   AND (?=0 OR EXISTS (SELECT 1 FROM search_cards WHERE event_id=events.id AND foreign_selected=1))
+                   ORDER BY eligible_from, id LIMIT 3""", (batch, foreign_only),
             ) if not international else ()
             selected = [row["id"] for row in deferred]
             available = {}
@@ -142,10 +151,21 @@ class EditorialStore:
                     (key, candidate.url, candidate.title.strip() or key),
                 )
                 event = db.execute(
-                    "SELECT id,state,offered_in FROM events WHERE url_key=?", (key,)
+                    "SELECT id,state,offered_in,eligible_from FROM events WHERE url_key=?", (key,)
                 ).fetchone()
+                if event["state"] in {"new", "deferred"} and (candidate.annotation or foreign_only):
+                    db.execute("UPDATE events SET title=? WHERE id=?", (candidate.title.strip() or key, event["id"]))
+                    db.execute(
+                        """INSERT INTO search_cards(event_id,annotation,foreign_selected) VALUES (?,?,?)
+                           ON CONFLICT(event_id) DO UPDATE SET annotation=CASE WHEN excluded.annotation<>''
+                           THEN excluded.annotation ELSE search_cards.annotation END,
+                           foreign_selected=max(search_cards.foreign_selected,excluded.foreign_selected)""",
+                        (event["id"], candidate.annotation.strip()[:500], foreign_only),
+                    )
                 if event["state"] == "new":
                     available[event["id"]] = event["offered_in"] is not None
+                elif foreign_only and event["state"] == "deferred" and event["eligible_from"] <= batch and event["id"] not in selected:
+                    available[event["id"]] = -1
             selected.extend(sorted(available, key=available.get)[:3 - len(selected)])
             for place, event_id in enumerate(selected):
                 db.execute(
