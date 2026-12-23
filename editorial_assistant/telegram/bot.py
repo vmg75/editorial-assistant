@@ -408,6 +408,9 @@ class EditorBot:
             extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[image.media_type]
             self.telegram.document(editor, f"cover-v{version}.{extension}", image.media_type, image.content,
                                    f"Иллюстрация выпуска #{event['id']} v{version}")
+        if event["state"] == "approved" and event["version"] == version:
+            self._delivery_status(editor, event, draft)
+            return
         review_text = f"Проверка {draft.review.verdict}"
         if draft.review.notes:
             review_text += "\n" + draft.review.notes
@@ -422,32 +425,35 @@ class EditorBot:
                 options.append(self._option(event, "Замечание к рисунку", "image"))
             options += [self._option(event, "Обновить справку и проверить", "refresh_brief"),
                         self._option(event, "Согласовать", "confirm", fingerprint=draft.fingerprint)]
-        status = "Предпросмотр сохранён."
-        if event["state"] == "approved" and event["version"] == version:
-            rows = self.store.delivery_status(event["id"], version)
-            labels = self.workflow.channels["channels"]
-            statuses = {"pending": "ожидает доставки", "published": "опубликовано", "failed": "отказ API",
-                        "sending": "отправка начата, требуется сверка при остановке",
-                        "uncertain": "результат требует сверки"}
-            lines = ["Согласовано."]
-            targets = {}
-            for row in rows:
-                settings = labels.get(row["channel"], {})
-                channel = settings.get("label", row["channel"])
-                lines.append(f"{channel} — {statuses.get(row['state'], row['state'])}")
-                if row["receipt"]:
-                    lines.extend(json.loads(row["receipt"]).get("links", []))
-                if row["error"]:
-                    lines.append(row["error"])
-                destination = destination_for(settings)
-                if destination and row["state"] in {"pending", "failed"}:
-                    targets[row["channel"]] = destination
-                    options.append(self._option(event, f"Опубликовать: {channel}", "publish",
-                                                targets={row["channel"]: destination}, fingerprint=draft.fingerprint))
-            if len(targets) > 1:
-                options.append(self._option(event, "Опубликовать на всех доступных площадках", "publish",
-                                            targets=targets, fingerprint=draft.fingerprint))
-            status = "\n".join(lines)
+        self._send(editor, "Предпросмотр сохранён.", options)
+
+    def _delivery_status(self, editor, event, draft=None):
+        draft = draft or self.store.draft(event["id"], event["version"])
+        options = [self._option(event, "История версий", "history")]
+        rows = self.store.delivery_status(event["id"], event["version"])
+        labels = self.workflow.channels["channels"]
+        statuses = {"pending": "ожидает доставки", "published": "опубликовано", "failed": "отказ API",
+                    "sending": "отправка начата, требуется сверка при остановке",
+                    "uncertain": "результат требует сверки"}
+        lines = ["Согласовано."]
+        targets = {}
+        for row in rows:
+            settings = labels.get(row["channel"], {})
+            channel = settings.get("label", row["channel"])
+            lines.append(f"{channel} — {statuses.get(row['state'], row['state'])}")
+            if row["receipt"]:
+                lines.extend(json.loads(row["receipt"]).get("links", []))
+            if row["error"]:
+                lines.append(row["error"])
+            destination = destination_for(settings)
+            if destination and row["state"] in {"pending", "failed"}:
+                targets[row["channel"]] = destination
+                options.append(self._option(event, f"Опубликовать: {channel}", "publish",
+                                            targets={row["channel"]: destination}, fingerprint=draft.fingerprint))
+        if len(targets) > 1:
+            options.append(self._option(event, "Опубликовать на всех доступных площадках", "publish",
+                                        targets=targets, fingerprint=draft.fingerprint))
+        status = "\n".join(lines)
         self._send(editor, status, options)
 
     def _publish(self, editor, event, action):
@@ -463,7 +469,7 @@ class EditorBot:
                     self.publisher.publish(event["id"], event["version"], channel, destination, action["fingerprint"])
                 except StaleAction:
                     continue
-            self._preview(editor, self.store.event(event["id"]))
+            self._delivery_status(editor, self.store.event(event["id"]))
 
         self._background(editor, event["id"], "Публикую согласованные материалы.", run)
 
@@ -499,7 +505,7 @@ class EditorBot:
             self.telegram.message(editor, "Версия согласована. Для каждой площадки создана запись на доставку.")
             if any(destination_for(self.workflow.channels["channels"].get(channel, {}))
                    for channel in draft.release["materials"]):
-                self._preview(editor, self.store.event(event["id"]))
+                self._delivery_status(editor, self.store.event(event["id"]), draft)
 
     def _refresh_brief(self, editor, event, draft):
         def run():

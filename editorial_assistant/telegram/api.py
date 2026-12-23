@@ -96,3 +96,14 @@ class Telegram:
     def photo(self, chat, filename, mime, data, caption=""):
         return self.call("sendPhoto", {"chat_id": chat, "caption": caption},
                          attachment=(filename, mime, data), attachment_field="photo", timeout=60)["message_id"]
+
+    def rich_post(self, chat, text, *, photo=None):
+        blocks = []
+        if photo:
+            blocks.append({"type": "photo", "photo": {"type": "photo", "media": "attach://cover"}})
+        blocks.append({"type": "paragraph", "text": text})
+        rich_message = {"blocks": blocks}
+        if photo:
+            rich_message = json.dumps(rich_message, ensure_ascii=False)
+        return self.call("sendRichMessage", {"chat_id": chat, "rich_message": rich_message},
+                         attachment=photo, attachment_field="cover", timeout=60)["message_id"]

@@ -59,18 +59,6 @@ def telegram_length(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def telegram_parts(text, limit=4096):
-    start = size = 0
-    for index, char in enumerate(text):
-        width = 2 if ord(char) > 0xffff else 1
-        if size + width > limit:
-            yield text[start:index]
-            start, size = index, 0
-        size += width
-    if start < len(text):
-        yield text[start:]
-
-
 class Publisher:
     def __init__(self, telegram, store, *, vk=None):
         self.telegram = telegram
@@ -114,12 +102,12 @@ class Publisher:
         image = draft.illustration
         if image:
             extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[image.media_type]
-            # Keep a complete caption when it fits. Longer approved texts are
-            # sent separately so no characters are lost or split in a sentence.
-            caption = content if telegram_length(content) <= 1024 else ""
-            record(self.telegram.photo(chat_id, f"cover.{extension}", image.media_type,
-                                       image.content, caption))
-            if caption:
-                return
-        for part in telegram_parts(content):
-            record(self.telegram.message(chat_id, part))
+            photo = (f"cover.{extension}", image.media_type, image.content)
+            if telegram_length(content) <= 1024:
+                record(self.telegram.photo(chat_id, *photo, caption=content))
+            else:
+                record(self.telegram.rich_post(chat_id, content, photo=photo))
+        elif telegram_length(content) <= 4096:
+            record(self.telegram.message(chat_id, content))
+        else:
+            record(self.telegram.rich_post(chat_id, content))
