@@ -212,6 +212,7 @@ class EditorBot:
         lines = ["Автоматический сбор новостей", f"Состояние: {'включён' if settings.enabled else 'на паузе'}",
                  f"Каждый день: {', '.join(settings.times)} ({settings.timezone})",
                  f"Режим: {MODES[settings.mode]}", f"Тема: {settings.query or self.default_query}",
+                 f"Лимит запросов за сбор: {settings.max_search_requests}",
                  f"Получатель: {'ты' if recipient == editor else recipient or 'не выбран'}"]
         last = self.store.last_scheduled_run()
         if last:

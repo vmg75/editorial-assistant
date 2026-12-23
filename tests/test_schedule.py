@@ -82,6 +82,7 @@ class ScheduledBotTest(unittest.TestCase):
     def test_search_limit_direct_command_applies_to_manual_and_scheduled(self):
         self.send("/schedule limit 2")
         self.assertEqual(self.settings.load().max_search_requests, 2)
+        self.assertIn("Лимит запросов за сбор: 2", self.telegram.messages[-1][1])
         self.send("/news")
         self.assertEqual(self.calls[-1][3], 2)
         self.settings.update(enabled=True, recipient_id=42, max_search_requests=1)
