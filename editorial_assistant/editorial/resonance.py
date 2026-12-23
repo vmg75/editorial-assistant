@@ -25,10 +25,52 @@ CRITERION_NAMES = {"coverage": "охват", "growth": "рост освещен�
                    "value": "редакционная ценность", "freshness": "свежесть"}
 SOURCE_TYPES = {"reporting", "editorial", "copy", "primary", "comment", "social"}
 METRIC_TYPES = {"views", "reddit_votes", "comments", "reactions"}
+CONTROL_QUERIES = ("local_query", "english_query", "entity_query", "social_query")
+COUNTRY_ALIASES = {
+    "united kingdom": "gb", "uk": "gb", "great britain": "gb",
+    "united states": "us", "united states of america": "us", "usa": "us",
+    "spain": "es", "colombia": "co", "japan": "jp", "france": "fr",
+    "china": "cn", "germany": "de", "italy": "it", "portugal": "pt",
+    "canada": "ca", "australia": "au", "india": "in", "brazil": "br",
+    "mexico": "mx", "argentina": "ar", "south korea": "kr", "singapore": "sg",
+}
+CONTROL_FORMAT = (
+    "Поля language и alternate_language — строчные коды языка (en, es, fr, ja). "
+    "Поля country и alternate_country — строго двухбуквенные строчные коды ISO 3166-1 alpha-2 "
+    "(Spain=es, Colombia=co, United Kingdom=gb, Japan=jp, France=fr, United States=us). "
+    "Не используй названия стран или регионов. "
+    "Для language=en обязательны alternate_query, alternate_language (отличный от en) и alternate_country."
+)
 
 
 def clean(value, limit=300):
     return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def country_code(value):
+    value = value.strip().lower() if isinstance(value, str) else ""
+    return COUNTRY_ALIASES.get(value, value)
+
+
+def control_fields(cluster):
+    fields = {key: clean(cluster.get(key), 220) for key in CONTROL_QUERIES}
+    fields.update(language=clean(cluster.get("language")).lower(), country=country_code(cluster.get("country")))
+    errors = [key for key in CONTROL_QUERIES if not fields[key]]
+    if not re.fullmatch("[a-z]{2,3}", fields["language"]):
+        errors.append("language")
+    if not re.fullmatch("[a-z]{2}", fields["country"]):
+        errors.append("country")
+    if fields["language"] == "en":
+        fields.update(alternate_language=clean(cluster.get("alternate_language")).lower(),
+                      alternate_country=country_code(cluster.get("alternate_country")),
+                      alternate_query=clean(cluster.get("alternate_query"), 220))
+        if not re.fullmatch("[a-z]{2,3}", fields["alternate_language"]) or fields["alternate_language"] == "en":
+            errors.append("alternate_language")
+        if not re.fullmatch("[a-z]{2}", fields["alternate_country"]):
+            errors.append("alternate_country")
+        if not fields["alternate_query"]:
+            errors.append("alternate_query")
+    return fields, errors
 
 
 def is_date(value):
@@ -251,31 +293,43 @@ class ResonanceSearch:
             "alternate_query, alternate_language, alternate_country (другой язык и регион для англоязычных событий), "
             "entity_query (короткий устойчивый запрос для GDELT и Trends на конкретное событие), "
             "social_query (запрос о реакциях, ролике, просмотрах/голосах). Все запросы должны содержать конкретные имена, "
-            "организацию, место или характерную подробность, а не общую тему.",
+            "организацию, место или характерную подробность, а не общую тему. " + CONTROL_FORMAT,
             {"topic": topic, "archive": archive, "articles": [{"id": i, **asdict(item)}
                                                              for i, item in enumerate(articles)]}, list,
         )
 
-    def control_search(self, cluster, initial):
-        language, country = cluster.get("language"), cluster.get("country")
-        local = clean(cluster.get("local_query"), 220)
-        english = clean(cluster.get("english_query"), 220)
-        entity = clean(cluster.get("entity_query"), 220)
-        social = clean(cluster.get("social_query"), 220)
-        if (not all((local, english, entity, social)) or not isinstance(language, str)
-                or not isinstance(country, str) or not re.fullmatch("[a-z]{2,3}", language)
-                or not re.fullmatch("[a-z]{2}", country)):
+    def prepare_control(self, cluster, initial, record):
+        fields, errors = control_fields(cluster)
+        if errors:
+            record["control_initial_errors"] = errors
+            try:
+                repaired = self.model(
+                    "Исправь некорректные поля контрольных запросов для указанного события. "
+                    "Сохрани конкретные имена и смысл запросов, не добавляй неподтверждённые факты. "
+                    "Верни JSON-объект со всеми требуемыми полями local_query, english_query, entity_query, "
+                    "social_query, language, country и для англоязычного события alternate_query, "
+                    "alternate_language, alternate_country. " + CONTROL_FORMAT,
+                    {"event": cluster["title"], "fields": fields, "invalid_fields": errors,
+                     "articles": [asdict(article) for article in initial]}, dict,
+                )
+                fields, errors = control_fields(repaired)
+            except ModelError as error:
+                record["reason"] = f"Не удалось исправить контрольные запросы ({', '.join(errors)}): {error}"
+                return None
+        if errors:
+            record["reason"] = f"Некорректные поля контрольных запросов после повторной генерации: {', '.join(errors)}."
             return None
+        record["control_queries"] = fields
+        return fields
+
+    def control_search(self, fields, initial):
+        language, country = fields["language"], fields["country"]
+        local, english = fields["local_query"], fields["english_query"]
+        entity, social = fields["entity_query"], fields["social_query"]
         jobs = []
         alternate = ("en", "us", english)
         if language == "en":
-            alt_language = clean(cluster.get("alternate_language"), 3)
-            alt_country = clean(cluster.get("alternate_country"), 2)
-            alt_query = clean(cluster.get("alternate_query"), 220)
-            if (not re.fullmatch("[a-z]{2,3}", alt_language) or alt_language == language
-                    or not re.fullmatch("[a-z]{2}", alt_country) or not alt_query):
-                return None
-            alternate = (alt_language, alt_country, alt_query)
+            alternate = (fields["alternate_language"], fields["alternate_country"], fields["alternate_query"])
         for lang, region, query in dict.fromkeys(((language, country, local), alternate)):
             jobs.append(("Google News", query, lang, region, DAYS, self.google.news, (query, lang, region, DAYS)))
         jobs.append(("Google Web", local, language, country, DAYS, self.google.web_news, (local, language, country, DAYS)))
@@ -511,11 +565,11 @@ class ResonanceSearch:
                 continue
             record = {"title": clean(cluster["title"]), "status": "reserve"}
             self.events.append(record)
-            control = self.control_search(cluster, [articles[i] for i in ids])
-            if control is None:
-                record["reason"] = "Не подготовлены точные контрольные запросы."
+            initial = [articles[i] for i in ids]
+            fields = self.prepare_control(cluster, initial, record)
+            if fields is None:
                 continue
-            sources, entity = control
+            sources, entity = self.control_search(fields, initial)
             record["sources"] = [asdict(source) for source in sources]
             try:
                 verification, reason, unavailable = self.verify(topic, cluster, sources, archive)

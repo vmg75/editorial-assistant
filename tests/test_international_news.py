@@ -11,7 +11,7 @@ from unittest.mock import patch
 from editorial_assistant.collectors.base import Candidate, NewsArticle
 from editorial_assistant.collectors.article import ArticleUnavailable
 from editorial_assistant.collectors.gdelt import parse_growth
-from editorial_assistant.editorial.resonance import growth_points, trends_change
+from editorial_assistant.editorial.resonance import ResonanceSearch, growth_points, trends_change
 from editorial_assistant.collectors.experts import ExpertFeed
 from editorial_assistant.collectors.serpapi import SerpApiSearch
 from editorial_assistant.collectors.yandex import SearchError
@@ -172,6 +172,49 @@ class InternationalNewsTest(unittest.TestCase):
         self.assertEqual(report["selection"], ["https://example.com/a", "https://example.org/a"])
         self.assertEqual(report["run"]["timezone"], "Europe/Moscow")
         self.assertTrue(any(query["provider"] == "Google News Full Coverage" for query in report["queries"]))
+
+    def test_control_search_normalizes_full_country_names_and_alternate(self):
+        search = ResonanceSearch(self.search, ArticleFixture(), GdeltFixture())
+        cluster = {"title": "Transport for London", "language": "EN", "country": "United Kingdom",
+                   "local_query": "TfL etiquette", "english_query": "TfL etiquette",
+                   "entity_query": "TfL Tube", "social_query": "TfL reactions",
+                   "alternate_language": "FR", "alternate_country": "France",
+                   "alternate_query": "TfL métro règles"}
+        record = {}
+        with patch.object(search, "model") as model:
+            fields = search.prepare_control(cluster, [], record)
+            model.assert_not_called()
+        search.control_search(fields, [])
+        self.assertIn(("TfL etiquette", "en", "gb", 7), self.google.requests)
+        self.assertIn(("TfL métro règles", "fr", "fr", 7), self.google.requests)
+        self.assertEqual(record["control_queries"], fields)
+
+    def test_control_search_repairs_invalid_country_and_missing_query(self):
+        search = ResonanceSearch(self.search, ArticleFixture(), GdeltFixture())
+        cluster = {"title": "Metro de Medellín", "language": "es", "country": "South America",
+                   "local_query": "Metro Medellín", "english_query": "Medellín metro",
+                   "entity_query": "Metro Medellín"}
+        fixed = {**cluster, "country": "Colombia", "social_query": "Metro Medellín reacciones"}
+        record = {}
+        with patch.object(search, "model", return_value=fixed) as model:
+            fields = search.prepare_control(cluster, [], record)
+            model.assert_called_once()
+        self.assertEqual(fields["country"], "co")
+        self.assertEqual(set(record["control_initial_errors"]), {"country", "social_query"})
+        search.control_search(fields, [])
+        self.assertIn(("Metro Medellín", "es", "co", 7), self.google.requests)
+
+    def test_control_search_keeps_invalid_repair_in_reserve(self):
+        search = ResonanceSearch(self.search, ArticleFixture(), GdeltFixture())
+        cluster = {"title": "Unclear event", "language": "es", "country": "Unknown region",
+                   "local_query": "event", "english_query": "event", "entity_query": "event",
+                   "social_query": "event reactions"}
+        record = {}
+        with patch.object(search, "model", return_value=cluster) as model:
+            self.assertIsNone(search.prepare_control(cluster, [], record))
+            model.assert_called_once()
+        self.assertIn("country", record["reason"])
+        self.assertFalse(self.google.requests)
 
     def test_popular_and_archive_filter(self):
         result = self.search.collect(TOPIC, "popular")
