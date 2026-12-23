@@ -31,8 +31,8 @@ class ScheduledBotTest(unittest.TestCase):
             self.bot.international_news = self
             self.bot.recover_schedule()
 
-    def collect(self, topic, mode, archive):
-        self.calls.append((topic, mode, archive))
+    def collect(self, topic, mode, archive, *, max_search_requests):
+        self.calls.append((topic, mode, archive, max_search_requests))
         return SimpleNamespace(cards=[NewsCard(f"https://example.org/news/{len(self.calls)}", "Новость",
                                                summary="Краткая аннотация")], notices=[], report={})
 
@@ -40,6 +40,8 @@ class ScheduledBotTest(unittest.TestCase):
         self.send("/schedule")
         self.click("Изменить время")
         self.send("18:00, 10:00", reply=len(self.telegram.messages))
+        self.click("Изменить лимит запросов")
+        self.send("3", reply=len(self.telegram.messages))
         self.click("Изменить тему")
         self.send("этикет в транспорте", reply=len(self.telegram.messages))
         self.click("Режим: Публикации экспертов")
@@ -48,6 +50,7 @@ class ScheduledBotTest(unittest.TestCase):
         settings = self.bot.schedule.load()
         self.assertEqual(settings.times, ("10:00", "18:00"))
         self.assertEqual(settings.mode, "experts")
+        self.assertEqual(settings.max_search_requests, 3)
         self.assertEqual(settings.query, "этикет в транспорте")
         self.assertEqual(settings.recipient_id, 42)
         self.assertTrue(settings.enabled)
@@ -66,6 +69,7 @@ class ScheduledBotTest(unittest.TestCase):
         self.restart()
         self.bot.tick_schedule(at(7, 9))
         self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][3], 5)
         self.assertTrue(any("Новость" in message[1] and message[2] for message in self.telegram.messages))
         first = self.store.last_scheduled_run()
         self.assertEqual(first["state"], "completed")
@@ -74,6 +78,20 @@ class ScheduledBotTest(unittest.TestCase):
         self.bot.tick_schedule(at(15))
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(len(self.store.query("SELECT * FROM scheduled_runs")), 2)
+
+    def test_search_limit_direct_command_applies_to_manual_and_scheduled(self):
+        self.send("/schedule limit 2")
+        self.assertEqual(self.settings.load().max_search_requests, 2)
+        self.send("/news")
+        self.assertEqual(self.calls[-1][3], 2)
+        self.settings.update(enabled=True, recipient_id=42, max_search_requests=1)
+        self.bot.tick_schedule(at(7))
+        self.assertEqual(self.calls[-1][3], 1)
+        self.send("/schedule limit -1")
+        self.assertEqual(self.settings.load().max_search_requests, 1)
+        self.send("/schedule limit 0")
+        self.send("/search")
+        self.assertIn("Поиск отключён", self.telegram.messages[-1][1])
 
     def test_busy_search_does_not_claim_slot_and_failure_is_logged_once(self):
         self.settings.update(enabled=True, recipient_id=42)

@@ -14,8 +14,9 @@ ENDPOINT = "https://api.gdeltproject.org/api/v2/doc/doc"
 
 
 class Gdelt:
-    def __init__(self, proxy=""):
+    def __init__(self, proxy="", *, max_attempts=2):
         self.proxy = proxy
+        self.max_attempts = max_attempts
         self.last_request = None
         self.unavailable = False
 
@@ -25,7 +26,7 @@ class Gdelt:
     def request(self, url):
         if self.unavailable:
             raise SearchError("GDELT недоступен в этом запуске.")
-        for attempt in range(2):
+        for attempt in range(self.max_attempts):
             if self.last_request is not None:
                 sleep(max(0, 5 - (monotonic() - self.last_request)))
             self.last_request = monotonic()
@@ -40,7 +41,7 @@ class Gdelt:
                 retry_after = error.headers.get("Retry-After", "") if error.headers else ""
                 error.close()
                 delay = int(retry_after) if retry_after.isdecimal() else 5
-                if error.code == 429 and attempt == 0 and delay <= 30:
+                if error.code == 429 and attempt + 1 < self.max_attempts and delay <= 30:
                     sleep(max(5, delay))
                     continue
                 self.unavailable = error.code == 429 or error.code >= 500

@@ -88,7 +88,7 @@ def main():
             mode, topic = args.preview_news
             if mode not in NEWS_LABELS or not topic.strip() or len(topic) > 330:
                 raise ValueError("Укажи режим news, experts или popular и тему до 330 символов.")
-            result = international.collect(topic, mode)
+            result = international.collect(topic, mode, max_search_requests=schedule.load().max_search_requests)
             for notice in result.notices:
                 print(notice)
             print("\n\n".join(describe_card(card) for card in result.cards[:3]) or "Подходящих карточек нет.")

@@ -13,6 +13,7 @@ from ..collectors.gdelt import Gdelt
 from ..collectors.experts import load_experts
 from ..collectors.yandex import SearchError
 from ..models.base import ModelError
+from .schedule import DEFAULT_SEARCH_LIMIT, validate_search_limit
 
 DAYS = 7
 DEFAULT_EDITIONS = "en:us,en:gb,fr:fr,es:es,ja:jp"
@@ -191,22 +192,33 @@ def metric_value_in_quote(value, quote):
 
 
 class ResonanceSearch:
-    def __init__(self, service, loader=None, gdelt=None, now=None):
+    def __init__(self, service, loader=None, gdelt=None, now=None, *, max_search_requests=DEFAULT_SEARCH_LIMIT):
         self.service = service
         self.google = service.google
         self.loader = loader if loader is not None else ArticleLoader()
-        self.gdelt = gdelt if gdelt is not None else Gdelt(service.expert_proxy)
+        self.gdelt = gdelt if gdelt is not None else Gdelt(service.expert_proxy, max_attempts=1)
         self.now = now or datetime.now(ZoneInfo("Europe/Moscow"))
         self.today = self.now.date()
         self.since = self.today - timedelta(days=DAYS - 1)
         self.queries = []
         self.limitations = []
         self.events = []
+        self.max_search_requests = validate_search_limit(max_search_requests)
+        self.requests_used = 0
 
     def model(self, instruction, material, expected):
         return self.service.model_json(instruction, material, expected)
 
-    def search(self, jobs):
+    @property
+    def remaining(self):
+        return self.max_search_requests - self.requests_used
+
+    def search(self, jobs, *, limit=None):
+        allowed = self.remaining if limit is None else min(self.remaining, limit)
+        jobs = jobs[:allowed]
+        self.requests_used += len(jobs)
+        if not jobs:
+            return []
         # Log both successful and failed requests without credentials or full HTML.
         def run(job):
             provider, query, language, country, days, function, args = job
@@ -258,26 +270,40 @@ class ResonanceSearch:
         return list(dict.fromkeys(queries))
 
     def discover(self, topic):
-        jobs = []
+        if not self.remaining:
+            return []
+        # Keep roughly half the run's quota for checking specific events.
+        discovery_limit = (self.max_search_requests + 1) // 2
+
+        def discover_search(jobs):
+            return self.search(jobs, limit=max(0, discovery_limit - self.requests_used))
+
         plan = self.plan(topic)
-        for direction, query, language, country in plan:
-            for provider, function in (("Google News", self.google.news), ("Google Web", self.google.web_news),
-                                       ("Google News по дате", self.google.dated_news)):
+        jobs = []
+        directions = []
+        # Cover separate directions/editions before repeating a query on additional engines.
+        for provider, function in (("Google News", self.google.news), ("Google Web", self.google.web_news),
+                                   ("Google News по дате", self.google.dated_news)):
+            for direction, query, language, country in plan:
                 jobs.append((provider, query, language, country, DAYS, function, (query, language, country, DAYS)))
-        results = self.search(jobs)
-        for record, (direction, *_rest) in zip(self.queries, [item for item in plan for _ in range(3)]):
+                directions.append(direction)
+        results = discover_search(jobs)
+        for record, direction in zip(self.queries, directions):
             record["direction"] = direction
         broad = next((item[1] for item in plan if item[2] == "en"), plan[0][1])
-        results += self.search([("GDELT ArtList", broad, "", "", DAYS, self.gdelt.article_list, (broad, DAYS))])
-        rising, = self.search([("Google Trends Rising", broad, "", "", DAYS, self.google.rising_queries, (broad, DAYS))])
-        self.queries[-1]["rising_queries"] = rising
-        results += self.search([("Google News (растущий запрос)", term, "en", "us", DAYS,
-                                 self.google.news, (term, "en", "us", DAYS)) for term in rising])
-        if self.service.experts_path.is_file():
+        results += discover_search([("GDELT ArtList", broad, "", "", DAYS, self.gdelt.article_list, (broad, DAYS))])
+        rising_results = discover_search([("Google Trends Rising", broad, "", "", DAYS,
+                                           self.google.rising_queries, (broad, DAYS))])
+        if rising_results:
+            rising, = rising_results
+            self.queries[-1]["rising_queries"] = rising
+            results += discover_search([("Google News (растущий запрос)", term, "en", "us", DAYS,
+                                         self.google.news, (term, "en", "us", DAYS)) for term in rising])
+        if self.requests_used < discovery_limit and self.service.experts_path.is_file():
             try:
                 experts = load_experts(self.service.experts_path)[:5]
-                results += self.search([("RSS", expert.name, "", "", DAYS, expert.recent,
-                                        (DAYS, self.service.expert_proxy)) for expert in experts])
+                results += discover_search([("RSS", expert.name, "", "", DAYS, expert.recent,
+                                             (DAYS, self.service.expert_proxy)) for expert in experts])
             except SearchError as error:
                 self.limitations.append(f"RSS: {error}")
         return unique_articles(interleave(results))
@@ -505,6 +531,9 @@ class ResonanceSearch:
                          tuple(related), resonance=evidence), ""
 
     def measure(self, evidence):
+        if not self.remaining:
+            return
+        self.requests_used += 1
         entity = evidence["entity_query"]
         record = {"provider": "GDELT TimelineVolRaw", "query": entity, "period_hours": 48,
                   "language": "", "country": "", "limit": None,
@@ -518,6 +547,9 @@ class ResonanceSearch:
             record.update(status="unavailable", error=str(error))
             self.limitations.append(f"GDELT, динамика: {error}")
         self.queries.append(record)
+        if not self.remaining:
+            return
+        self.requests_used += 1
         record = {"provider": "Google Trends", "query": entity, "period_days": DAYS,
                   "language": "", "country": "", "limit": None,
                   "started_at": datetime.now(ZoneInfo("Europe/Moscow")).isoformat()}
@@ -565,6 +597,9 @@ class ResonanceSearch:
                 continue
             record = {"title": clean(cluster["title"]), "status": "reserve"}
             self.events.append(record)
+            if not self.remaining:
+                record["reason"] = "Лимит поисковых запросов исчерпан до контрольного поиска."
+                continue
             initial = [articles[i] for i in ids]
             fields = self.prepare_control(cluster, initial, record)
             if fields is None:
@@ -601,15 +636,18 @@ class ResonanceSearch:
         rejected = [event for event in self.events if event["status"] in {"reserve", "rejected"}]
         if len(articles) < 30:
             self.limitations.append(f"Небольшая исходная выборка: {len(articles)} уникальных публикаций.")
+        if not self.remaining:
+            self.limitations.append("Достигнут лимит поисковых запросов; часть направлений или метрик не проверена.")
         self.limitations = list(dict.fromkeys(self.limitations))
         report = {"run": {"topic": topic, "mode": mode, "started_at": self.now.isoformat(),
                           "from": self.since.isoformat(), "to": self.today.isoformat(), "timezone": "Europe/Moscow",
-                          "discovered": len(articles), "checked": len(self.events)},
+                          "discovered": len(articles), "checked": len(self.events),
+                          "max_search_requests": self.max_search_requests, "search_requests_used": self.requests_used},
                   "queries": self.queries, "events": self.events,
                   "discovery": [asdict(article) for article in articles],
                   "selection": [card.url for card in cards[:3]], "limitations": self.limitations}
         summary = (f"Поиск {self.since:%d.%m}–{self.today:%d.%m.%Y} (Москва). "
-                   f"Запросов: {len(self.queries)}; уникальных публикаций: {len(articles)}; "
+                   f"Запросов: {self.requests_used}/{self.max_search_requests}; уникальных публикаций: {len(articles)}; "
                    f"событий проверено: {len(self.events)}; подходят: {len(cards)}.")
         if rejected:
             summary += "\nРезерв и исключения:\n" + "\n".join(f'• {item["title"]}: {item["reason"]}' for item in rejected)

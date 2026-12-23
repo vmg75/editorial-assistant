@@ -10,7 +10,7 @@ from ..collectors.yandex import SearchError
 from ..editorial.agents import split_legacy_brief
 from ..editorial.delivery import Publisher
 from ..editorial.news import NEWS_LABELS, describe_card
-from ..editorial.schedule import MODES, parse_times
+from ..editorial.schedule import DEFAULT_SEARCH_LIMIT, MODES, parse_search_limit, parse_times
 from ..editorial.store import StaleAction
 from ..models.base import ModelError
 from .api import TelegramError
@@ -97,7 +97,9 @@ class EditorBot:
         elif command == "/drafts":
             self._drafts(editor)
         elif command == "/schedule":
-            if argument:
+            if argument.startswith("limit "):
+                self._schedule_change(editor, max_search_requests=parse_search_limit(argument[6:].strip()))
+            elif argument:
                 self._schedule_change(editor, times=parse_times(argument))
             else:
                 self._schedule_menu(editor)
@@ -154,17 +156,22 @@ class EditorBot:
         if len(query) > 330:
             raise ValueError("Сократи поисковый запрос до 330 символов.")
 
+        limit = self.schedule.load().max_search_requests if self.schedule else DEFAULT_SEARCH_LIMIT
+        if not limit:
+            raise SearchError("Поиск отключён лимитом 0. Измени лимит через /schedule.")
+        enabled = tuple(self.collectors)[:limit]
+
         def run():
             prior = self.store.query("SELECT id FROM batches WHERE request_id=?", (request_id,))
-            foreign_only = tuple(self.collectors) == ("google",)
+            foreign_only = enabled == ("google",)
             batch = prior[0]["id"] if prior else self.store.new_batch(
-                request_id, query, collect_candidates(self.collectors, tuple(self.collectors), query),
+                request_id, query, collect_candidates(self.collectors, enabled, query),
                 foreign_only=foreign_only,
             )
             self._cards(editor, batch)
 
-        notice = "Google: ищу зарубежные материалы." if tuple(self.collectors) == ("google",) else (
-            "Яндекс: ищу материалы." if tuple(self.collectors) == ("yandex",) else "Ищу материалы.")
+        notice = "Google: ищу зарубежные материалы." if enabled == ("google",) else (
+            "Яндекс: ищу материалы." if enabled == ("yandex",) else "Ищу материалы.")
         self._background(editor, "search", notice + " Результат появится в этом чате.", run)
 
     def _start_news(self, editor, topic, mode, request_id):
@@ -183,7 +190,8 @@ class EditorBot:
         prior = self.store.query("SELECT id FROM batches WHERE request_id=?", (request_id,))
         if prior:
             return prior[0]["id"]
-        result = self.international_news.collect(topic, mode, self.store.news_archive())
+        limit = self.schedule.load().max_search_requests if self.schedule else DEFAULT_SEARCH_LIMIT
+        result = self.international_news.collect(topic, mode, self.store.news_archive(), max_search_requests=limit)
         batch = self.store.new_batch(request_id, topic, result.cards, international=True, news_report=result.report)
         for notice in result.notices:
             self._send(editor, notice if result.report else notice[:1000])
@@ -214,7 +222,8 @@ class EditorBot:
         options = [("Приостановить", {"kind": "schedule_disable"})] if settings.enabled else [
             ("Включить сбор", {"kind": "schedule_enable"})]
         options += [("Изменить время", {"kind": "schedule_times"}),
-                    ("Изменить тему", {"kind": "schedule_topic"})]
+                    ("Изменить тему", {"kind": "schedule_topic"}),
+                    ("Изменить лимит запросов", {"kind": "schedule_limit"})]
         options += [(f"Режим: {label}", {"kind": "schedule_mode", "mode": mode})
                     for mode, label in MODES.items() if mode != settings.mode]
         self._send(editor, "\n".join(lines), options)
@@ -397,6 +406,8 @@ class EditorBot:
                 self._ask(editor, action, "Ответь временем по расписанию, например 10:00, 18:00.")
             elif kind == "schedule_topic":
                 self._ask(editor, action, "Ответь темой сбора или напиши «-» для темы по умолчанию.")
+            elif kind == "schedule_limit":
+                self._ask(editor, action, "Ответь максимальным числом поисковых запросов за сбор (0 — отключить сбор).")
             return
         event = self.store.event(action["event"])
         if kind == "preview":
@@ -666,9 +677,11 @@ class EditorBot:
 
     def _receive_reply(self, editor, message_id, action, text):
         kind = action["kind"]
-        if kind in {"schedule_times", "schedule_topic"}:
+        if kind in {"schedule_times", "schedule_topic", "schedule_limit"}:
             if kind == "schedule_times":
                 self._schedule_change(editor, times=parse_times(text))
+            elif kind == "schedule_limit":
+                self._schedule_change(editor, max_search_requests=parse_search_limit(text))
             else:
                 self._schedule_change(editor, query="" if text == "-" else text)
             self.store.clear_reply(editor, message_id)

@@ -17,6 +17,7 @@ from editorial_assistant.collectors.serpapi import SerpApiSearch
 from editorial_assistant.collectors.yandex import SearchError
 from editorial_assistant.editorial.news import ForeignWebSearch, InternationalNews
 from editorial_assistant.editorial.store import EditorialStore
+from editorial_assistant.editorial.schedule import ScheduleSettings
 from editorial_assistant.telegram.bot import EditorBot
 from test_serpapi import Response
 from test_telegram_bot import FakeTelegram, ImmediateExecutor
@@ -120,7 +121,7 @@ class ModelsFixture:
             for title, urls in (("Спор о подлокотниках в самолёте", (
                     "https://example.com/a", "https://example.fr/a", "https://example.es/a")),
                                 ("Пассажиры спорят о наушниках", ("https://example.org/a", "https://another.fr/a"))):
-                clusters.append({"title": title, "items": [ids[url] for url in urls],
+                clusters.append({"title": title, "items": [ids[url] for url in urls if url in ids],
                                  "local_query": "controverse avion", "language": "fr", "country": "fr",
                                  "english_query": "plane controversy", "entity_query": urls[0],
                                  "social_query": "flight controversy views"})
@@ -141,7 +142,9 @@ class InternationalNewsTest(unittest.TestCase):
     def test_telegram_airplane_etiquette_and_deferred_group(self):
         store = EditorialStore(self.root / "bot.sqlite3")
         telegram = FakeTelegram()
-        bot = EditorBot(telegram, store, None, {}, [42], TOPIC, international_news=self.search)
+        schedule = ScheduleSettings(self.root / "schedule.json")
+        schedule.update(max_search_requests=100)
+        bot = EditorBot(telegram, store, None, {}, [42], TOPIC, international_news=self.search, schedule=schedule)
         self.addCleanup(bot.close)
         bot.executor.shutdown()
         bot.executor = ImmediateExecutor()
@@ -216,18 +219,45 @@ class InternationalNewsTest(unittest.TestCase):
         self.assertIn("country", record["reason"])
         self.assertFalse(self.google.requests)
 
+    def test_default_budget_reserves_control_search_and_resets_per_run(self):
+        for mode in ("news", "popular"):
+            self.google.requests.clear()
+            self.google.web_requests.clear()
+            result = self.search.collect(TOPIC, mode)
+            run = result.report["run"]
+            self.assertEqual(run["max_search_requests"], 5)
+            self.assertEqual(run["search_requests_used"], 5)
+            self.assertEqual(len(result.report["queries"]), 5)
+            self.assertEqual(len(self.google.requests), 5)
+            self.assertEqual(self.google.web_requests, [])
+            self.assertTrue(result.cards)
+            self.assertTrue(any("Лимит" in e.get("reason", "") for e in result.report["events"]))
+            self.assertIn("Запросов: 5/5", result.notices[0])
+
+    def test_budget_counts_failed_calls_and_skips_metrics(self):
+        with patch.object(self.google, "news", side_effect=SearchError("unavailable")) as search:
+            result = self.search.collect(TOPIC, "news", max_search_requests=3)
+        self.assertEqual(search.call_count, 2)
+        self.assertEqual(result.report["run"]["search_requests_used"], 2)
+        self.assertTrue(all(q["status"] == "unavailable" for q in result.report["queries"]))
+        with patch.object(self.google, "news") as search, patch.object(self.models, "complete") as model:
+            result = self.search.collect(TOPIC, "news", max_search_requests=0)
+        search.assert_not_called()
+        model.assert_not_called()
+        self.assertEqual(result.report["run"]["search_requests_used"], 0)
+
     def test_popular_and_archive_filter(self):
-        result = self.search.collect(TOPIC, "popular")
+        result = self.search.collect(TOPIC, "popular", max_search_requests=100)
         self.assertEqual(len(result.cards), 2)
         self.assertFalse(any(query["provider"] == "Яндекс" for query in result.report["queries"]))
         archive = [{"title": "Другой заголовок", "urls": ["https://example.fr/a?utm_source=test"]}]
-        self.assertEqual([card.url for card in self.search.collect(TOPIC, "popular", archive).cards], ["https://example.org/a"])
+        self.assertEqual([card.url for card in self.search.collect(TOPIC, "popular", archive, max_search_requests=100).cards], ["https://example.org/a"])
 
     def test_common_rating_excludes_missing_metrics_for_every_candidate(self):
         with patch.object(
                 self.search.gdelt, "growth", side_effect=[GdeltFixture().growth("", datetime.now(timezone.utc)),
                                                         SearchError("GDELT недоступен")]):
-            cards = self.search.collect(TOPIC, "popular").cards
+            cards = self.search.collect(TOPIC, "popular", max_search_requests=100).cards
         self.assertEqual(len(cards), 2)
         self.assertEqual([card.resonance["score"]["denominator"] for card in cards], [60, 60])
         self.assertEqual(cards[0].resonance["points"]["interest"], 15)
@@ -242,7 +272,7 @@ class InternationalNewsTest(unittest.TestCase):
                 raise ArticleUnavailable("Недоступно")
             return load(url)
         with patch.object(self.search.article_loader, "load", side_effect=inaccessible):
-            result = self.search.collect(TOPIC, "news")
+            result = self.search.collect(TOPIC, "news", max_search_requests=100)
         self.assertEqual([card.url for card in result.cards], ["https://example.org/a"])
         first = result.report["events"][0]
         self.assertEqual(first["status"], "reserve")
@@ -318,9 +348,21 @@ class InternationalNewsTest(unittest.TestCase):
         self.assertEqual(store.event(old["id"])["state"], "deferred")
 
     def test_news_does_not_depend_on_russian_search(self):
-        result = self.search.collect(TOPIC, "news")
+        result = self.search.collect(TOPIC, "news", max_search_requests=100)
         self.assertEqual(len(result.cards), 2)
         self.assertFalse(any(query["provider"] == "Яндекс" for query in result.report["queries"]))
+
+    @patch("editorial_assistant.collectors.experts.api_opener")
+    def test_expert_feed_budget_caps_requests(self, opener):
+        self.search.experts_path.write_text(json.dumps([
+            {"name": f"Expert {i}", "rss": f"https://example{i}.net/feed"} for i in range(8)
+        ]))
+        opener.return_value.open.side_effect = lambda *args, **kwargs: Response(b"<rss><channel/></rss>")
+        result = self.search.collect(TOPIC, "experts")
+        self.assertEqual(opener.return_value.open.call_count, 5)
+        self.assertIn("5/5", result.notices[0])
+        self.search.collect(TOPIC, "experts", max_search_requests=0)
+        self.assertEqual(opener.return_value.open.call_count, 5)
 
     @patch("editorial_assistant.collectors.experts.api_opener")
     def test_expert_feed_and_archive(self, opener):

@@ -8,6 +8,7 @@ from ..collectors.base import Candidate, NewsCard, article_key
 from ..collectors.experts import load_experts
 from ..collectors.yandex import SearchError
 from ..models.base import ModelError
+from .schedule import DEFAULT_SEARCH_LIMIT, validate_search_limit
 
 
 NEWS_LABELS = {"news": "Резонансные зарубежные новости", "experts": "Посты экспертов", "popular": "Резонансные события"}
@@ -176,21 +177,29 @@ class InternationalNews:
     def model_json(self, instruction, data, expected):
         return model_json(self.models, instruction, data, expected)
 
-    def collect(self, topic, mode, archive=()):
+    def collect(self, topic, mode, archive=(), *, max_search_requests=DEFAULT_SEARCH_LIMIT):
+        validate_search_limit(max_search_requests)
         if mode in {"news", "popular"}:
             if not self.google:
                 raise SearchError("Добавь SERPAPI_API_KEY для Google News.")
             from .resonance import ResonanceSearch
-            return ResonanceSearch(self, self.article_loader, self.gdelt).collect(topic, mode, archive)
+            return ResonanceSearch(self, self.article_loader, self.gdelt,
+                                   max_search_requests=max_search_requests).collect(topic, mode, archive)
         notices = []
         if mode != "experts":
             raise ValueError("Неизвестный режим международного поиска.")
+        if not max_search_requests:
+            return NewsSelection([], ["Запросов: 0/0. Сбор отключён лимитом."])
+        experts = load_experts(self.experts_path)
         jobs = {expert.name: (expert.recent, DAYS, self.expert_proxy)
-                for expert in load_experts(self.experts_path)}
+                for expert in experts[:max_search_requests]}
         if not jobs:
             raise SearchError("Добавь экспертов в список источников.")
 
         gathered = self.run_searches(jobs, notices)
+        notices.insert(0, f"Запросов к лентам: {len(jobs)}/{max_search_requests}.")
+        if len(jobs) < len(experts):
+            notices.append("Достигнут лимит, часть лент не проверена.")
         if not gathered:
             raise SearchError("Сбор публикаций не завершился. " + " ".join(notices))
         by_url = {}

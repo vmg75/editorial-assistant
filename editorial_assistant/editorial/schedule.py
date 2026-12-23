@@ -10,8 +10,23 @@ from threading import Lock
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+DEFAULT_SEARCH_LIMIT = 5
+
+
 MODES = {"news": "Резонансные новости", "popular": "Популярные события",
          "experts": "Публикации экспертов"}
+
+
+def validate_search_limit(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Лимит поиска должен быть целым неотрицательным числом.")
+    return value
+
+
+def parse_search_limit(text):
+    if not text.isascii() or not text.isdecimal():
+        raise ValueError("Укажи целое число запросов (0 — отключить сбор).")
+    return validate_search_limit(int(text))
 
 
 def parse_times(text):
@@ -30,8 +45,10 @@ class Schedule:
     query: str = ""
     recipient_id: int | None = None
     catch_up_minutes: int = 60
+    max_search_requests: int = DEFAULT_SEARCH_LIMIT
 
     def __post_init__(self):
+        validate_search_limit(self.max_search_requests)
         if type(self.enabled) is not bool:
             raise ValueError("enabled в расписании должен быть true или false.")
         if not isinstance(self.times, (tuple, list)) or any(not isinstance(v, str) for v in self.times):
