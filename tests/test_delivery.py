@@ -85,6 +85,9 @@ class DeliveryTest(unittest.TestCase):
         self.posts.append((owner_id, content))
         return 21
 
+    def configured(self):
+        return True
+
     def rich_post(self, chat, text, *, photo=None):
         self.rich.append((chat, text, photo))
         return 72

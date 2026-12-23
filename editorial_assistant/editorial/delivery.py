@@ -15,6 +15,9 @@ class DeliveryError(RuntimeError):
 
 
 class VKPublisher:
+    def configured(self):
+        return bool(os.environ.get("VK_COMMUNITY_TOKEN"))
+
     def post(self, owner_id, content):
         token = os.environ.get("VK_COMMUNITY_TOKEN")
         if not token:
@@ -64,6 +67,12 @@ class Publisher:
         self.telegram = telegram
         self.store = store
         self.vk = vk or VKPublisher()
+
+    def configured_destination(self, settings):
+        destination = destination_for(settings)
+        if destination and destination["type"] == "vk" and not self.vk.configured():
+            return None
+        return destination
 
     def publish(self, event_id, version, channel, destination, fingerprint):
         draft = self.store.draft(event_id, version)

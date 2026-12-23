@@ -105,6 +105,7 @@ class BotTest(unittest.TestCase):
         models = Models(model_routes, {"analysis": RecordedAnalysis(), "text": self.writer},
                         {"image": self.illustrator})
         channels = json.loads((ROOT / "examples/channels.json").read_text(encoding="utf-8"))
+        channels["channels"]["telegram_main"]["destination"] = {"chat_id": -1001234567890}
         self.workflow = Orchestrator(models, channels)
         self.counter = 100
         self.restart()
@@ -130,6 +131,12 @@ class BotTest(unittest.TestCase):
         }})
 
     def test_editor_workflow_persists_and_enqueues_exact_approved_version(self):
+        self.workflow.channels["channels"]["telegram_second"] = {
+            "type": "telegram", "label": "Второй канал", "destination": {"chat_id": -1001234567891},
+        }
+        self.workflow.channels["presets"]["two_telegram"] = {
+            "label": "Два Telegram", "channels": ["telegram_main", "telegram_second"],
+        }
         self.send("/start")
         self.click("Запустить поиск")
         self.assertEqual(self.search.queries, ["этикет"])
@@ -137,7 +144,7 @@ class BotTest(unittest.TestCase):
         self.click("Выбрать")
         self.restart()
         self.click("Выбрать")
-        self.click("Telegram + сайт")
+        self.click("Два Telegram")
         self.assertEqual(self.store.event(2)["version"], 1)
         request = self.writer.requests[-1][1]
         self.assertEqual(request["brief"], "Факты для подготовки выпуска.")
@@ -147,9 +154,9 @@ class BotTest(unittest.TestCase):
         self.click("Согласовать")
         obsolete = self.telegram.button("Подтвердить версию")
         self.click("Заменить текст вручную")
-        self.click("Сайт · Заголовок")
-        self.send("Заголовок редактора", reply=len(self.telegram.messages))
-        self.assertEqual(self.store.draft(2, 2).release["materials"]["website"]["title"], "Заголовок редактора")
+        self.click("Второй канал · Пост")
+        self.send("Текст редактора", reply=len(self.telegram.messages))
+        self.assertEqual(self.store.draft(2, 2).release["materials"]["telegram_second"]["content"], "Текст редактора")
         self.assertEqual(len(self.illustrator.requests), 1)
         self.click("", token=obsolete)
         self.assertTrue("устарела" in self.telegram.messages[-1][1])
@@ -164,13 +171,13 @@ class BotTest(unittest.TestCase):
         self.click("Подтвердить версию")
         self.click("Подтвердить версию")
         deliveries = self.store.query("SELECT * FROM deliveries")
-        self.assertEqual({row["channel"] for row in deliveries}, {"telegram_main", "website"})
+        self.assertEqual({row["channel"] for row in deliveries}, {"telegram_main", "telegram_second"})
         self.assertEqual({row["version"] for row in deliveries}, {3})
         self.assertEqual({row["fingerprint"] for row in deliveries}, {self.store.draft(2, 3).fingerprint})
         self.restart()
         self.send("/drafts")
         self.click("Открыть #2")
-        self.assertIn("Сайт — ожидает доставки", self.telegram.messages[-1][1])
+        self.assertIn("Второй канал — ожидает доставки", self.telegram.messages[-1][1])
         self.click("История версий")
         self.click("Версия 1")
         self.assertEqual(self.store.event(2)["state"], "approved")
@@ -191,6 +198,25 @@ class BotTest(unittest.TestCase):
         self.click("Пропустить")
         self.send("/search третья подборка", update_id=402)
         self.assertEqual([event["id"] for event in self.store.latest()], [2])
+
+    def test_only_configured_presets_and_stale_buttons_are_rejected(self):
+        self.workflow.channels["channels"]["vk_main"] = {
+            "type": "vk", "label": "VK", "destination": {"owner_id": -123},
+        }
+        self.workflow.channels["presets"]["telegram_and_vk"] = {
+            "label": "Telegram + VK", "channels": ["telegram_main", "vk_main"],
+        }
+        self.send("/search")
+        with patch.dict(os.environ, {"VK_COMMUNITY_TOKEN": "fixture"}):
+            self.click("Выбрать")
+            stale = self.telegram.button("Telegram + VK")
+        with patch.dict(os.environ, {"VK_COMMUNITY_TOKEN": ""}):
+            self.click("Выбрать")
+            labels = [button["text"] for row in self.telegram.messages[-1][2] for button in row]
+            self.assertEqual(labels, ["Telegram"])
+            self.click("", token=stale)
+            self.assertIn("не настроены", self.telegram.messages[-1][1])
+            self.assertFalse(self.store.query("SELECT * FROM drafts"))
 
     def test_refresh_brief_rechecks_same_materials_and_rejects_old_action(self):
         self.send("/search")

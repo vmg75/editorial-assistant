@@ -45,6 +45,9 @@ if [[ ! -d $state/config ]]; then
     runuser -u codex -- install -d -m 0700 "$state/config"
 fi
 runuser -u codex -- cp -n "$release/examples/"{channels,models}.json "$state/config/"
+if [[ -f $release/examples/schedule.json ]]; then
+    runuser -u codex -- cp -n "$release/examples/schedule.json" "$state/config/"
+fi
 if [[ ! -d $state/config/editorial ]]; then
     runuser -u codex -- cp -R "$release/examples/editorial" "$state/config/editorial"
 fi

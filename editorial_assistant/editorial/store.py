@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS news_cards (
 CREATE TABLE IF NOT EXISTS news_runs (
     batch_id INTEGER PRIMARY KEY REFERENCES batches(id), payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS scheduled_runs (
+    id INTEGER PRIMARY KEY, slot TEXT UNIQUE NOT NULL, recipient_id INTEGER NOT NULL,
+    mode TEXT NOT NULL, query TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'running',
+    batch_id INTEGER REFERENCES batches(id), error TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at TEXT
+);
 CREATE TABLE IF NOT EXISTS search_cards (
     event_id INTEGER PRIMARY KEY REFERENCES events(id), annotation TEXT NOT NULL,
     foreign_selected INTEGER NOT NULL DEFAULT 0
@@ -119,6 +125,29 @@ class EditorialStore:
     def news_run(self, batch_id):
         rows = self.query("SELECT payload FROM news_runs WHERE batch_id=?", (batch_id,))
         return json.loads(rows[0]["payload"]) if rows else None
+
+    def claim_scheduled_run(self, slot, recipient, mode, query):
+        with self.transaction() as db:
+            result = db.execute("INSERT OR IGNORE INTO scheduled_runs(slot,recipient_id,mode,query) VALUES (?,?,?,?)",
+                                (slot, recipient, mode, query))
+            return result.lastrowid if result.rowcount else None
+
+    def finish_scheduled_run(self, run_id, state, batch_id=None, error=""):
+        with self.transaction() as db:
+            db.execute("UPDATE scheduled_runs SET state=?,batch_id=?,error=?,finished_at=CURRENT_TIMESTAMP "
+                       "WHERE id=? AND state='running'", (state, batch_id, error, run_id))
+
+    def interrupt_scheduled_runs(self):
+        with self.transaction() as db:
+            rows = db.execute("SELECT * FROM scheduled_runs WHERE state='running'").fetchall()
+            db.execute("""UPDATE scheduled_runs SET state='interrupted',finished_at=CURRENT_TIMESTAMP,
+                          batch_id=(SELECT id FROM batches WHERE request_id=-scheduled_runs.id),
+                          error='Перезапуск службы во время сбора' WHERE state='running'""")
+            return rows
+
+    def last_scheduled_run(self):
+        rows = self.query("SELECT * FROM scheduled_runs ORDER BY id DESC LIMIT 1")
+        return rows[0] if rows else None
 
     def search_annotation(self, event_id):
         rows = self.query("SELECT annotation FROM search_cards WHERE event_id=?", (event_id,))

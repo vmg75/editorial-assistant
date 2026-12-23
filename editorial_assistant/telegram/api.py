@@ -76,6 +76,7 @@ class Telegram:
                     ("add", "Добавить ссылку"), ("latest", "Текущая подборка"),
                     ("drafts", "Черновики и согласованные выпуски"),
                     ("draft", "Открыть выпуск"), ("cancel", "Отменить ввод")]
+        commands.append(("schedule", "Настроить автоматический сбор"))
         self.call("setMyCommands", {"commands": [{"command": name, "description": description}
                                                    for name, description in commands]})
 

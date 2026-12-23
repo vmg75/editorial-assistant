@@ -11,6 +11,7 @@ from ..configure import load_models
 from ..editorial.news import ForeignWebSearch, InternationalNews, NEWS_LABELS, describe_card
 from ..editorial.orchestrator import Orchestrator
 from ..editorial.profile import load_guidance
+from ..editorial.schedule import ScheduleSettings
 from ..editorial.source import AlternativeSources
 from ..editorial.store import EditorialStore
 from ..models.base import ModelError
@@ -37,6 +38,7 @@ def search_collectors():
 def poll(bot, telegram):
     offset = 0
     while True:
+        bot.tick_schedule()
         try:
             for update in telegram.updates(offset):
                 try:
@@ -57,6 +59,7 @@ def main():
     parser.add_argument("--models", type=Path, default=Path("config/models.json"))
     parser.add_argument("--channels", type=Path, default=Path("config/channels.json"))
     parser.add_argument("--editorial", type=Path, default=Path("config/editorial"))
+    parser.add_argument("--schedule", type=Path, help="JSON настроек расписания; по умолчанию рядом с channels.json.")
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--check", action="store_true", help="Проверить локальные конфиги и базу.")
     parser.add_argument("--preview-news", nargs=2, metavar=("РЕЖИМ", "ТЕМА"),
@@ -65,6 +68,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         channels = json.loads(args.channels.read_text(encoding="utf-8"))
+        schedule = ScheduleSettings(args.schedule or args.channels.with_name("schedule.json"))
+        schedule.load()
         models = load_models(args.models)
         guidance = load_guidance(args.editorial, channels, image_model=models.choices["image"].model)
         workflow = Orchestrator(models, channels, guidance=guidance)
@@ -127,8 +132,10 @@ def main():
             os.environ.get("EDITORIAL_SEARCH_QUERY", "новости правила этикета поведение общественные места"),
             international_news=international,
             alternative_sources=AlternativeSources(collectors.get("google"), collectors.get("yandex"), models),
+            schedule=schedule,
         )
         try:
+            bot.recover_schedule()
             poll(bot, telegram)
         finally:
             bot.close()

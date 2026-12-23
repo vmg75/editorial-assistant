@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import logging
 from threading import Event, Lock, Thread
@@ -7,8 +8,9 @@ from ..collectors.base import Candidate, article_key, collect_candidates
 from ..collectors.article import ArticleLoader, ArticleUnavailable
 from ..collectors.yandex import SearchError
 from ..editorial.agents import split_legacy_brief
-from ..editorial.delivery import Publisher, destination_for
+from ..editorial.delivery import Publisher
 from ..editorial.news import NEWS_LABELS, describe_card
+from ..editorial.schedule import MODES, parse_times
 from ..editorial.store import StaleAction
 from ..models.base import ModelError
 from .api import TelegramError
@@ -26,13 +28,14 @@ HELP = (
     "/latest — открыть текущую подборку\n"
     "/drafts — черновики, версии и согласованные выпуски\n"
     "/draft номер [версия] — открыть конкретный выпуск\n"
+    "/schedule — настроить автоматический сбор\n"
     "/cancel — отменить ввод замечания или текста"
 )
 
 
 class EditorBot:
     def __init__(self, telegram, store, workflow, collectors, editors, default_query, *, international_news=None,
-                 article_loader=None, alternative_sources=None, publisher=None):
+                 article_loader=None, alternative_sources=None, publisher=None, schedule=None):
         self.telegram = telegram
         self.store = store
         self.workflow = workflow
@@ -43,6 +46,8 @@ class EditorBot:
         self.article_loader = article_loader or ArticleLoader()
         self.alternative_sources = alternative_sources
         self.publisher = publisher or Publisher(telegram, store)
+        self.schedule = schedule
+        self.schedule_issue = None
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.running = set()
         self.lock = Lock()
@@ -91,6 +96,11 @@ class EditorBot:
             self._cards(editor)
         elif command == "/drafts":
             self._drafts(editor)
+        elif command == "/schedule":
+            if argument:
+                self._schedule_change(editor, times=parse_times(argument))
+            else:
+                self._schedule_menu(editor)
         elif command == "/draft":
             parts = argument.split()
             if len(parts) not in {1, 2} or any(not part.isascii() or not part.isdecimal()
@@ -116,6 +126,8 @@ class EditorBot:
         ]
         if self.international_news:
             options.insert(0, ("Найти резонансные новости", {"kind": "news"}))
+        if self.schedule:
+            options.append(("Расписание сбора", {"kind": "schedule"}))
         self._send(editor, HELP, options)
 
     def _send(self, editor, text, options=()):
@@ -162,17 +174,113 @@ class EditorBot:
             raise ValueError("Сократи тему до 330 символов.")
 
         def run():
-            prior = self.store.query("SELECT id FROM batches WHERE request_id=?", (request_id,))
-            if prior:
-                self._cards(editor, prior[0]["id"])
-                return
-            result = self.international_news.collect(topic, mode, self.store.news_archive())
-            batch = self.store.new_batch(request_id, topic, result.cards, international=True, news_report=result.report)
-            for notice in result.notices:
-                self._send(editor, notice if result.report else notice[:1000])
+            batch = self._collect_news(editor, topic, mode, request_id)
             self._cards(editor, batch)
 
         self._background(editor, "search", f"{NEWS_LABELS[mode]}. Ищу события, проверяю источники и архив редакции.", run)
+
+    def _collect_news(self, editor, topic, mode, request_id):
+        prior = self.store.query("SELECT id FROM batches WHERE request_id=?", (request_id,))
+        if prior:
+            return prior[0]["id"]
+        result = self.international_news.collect(topic, mode, self.store.news_archive())
+        batch = self.store.new_batch(request_id, topic, result.cards, international=True, news_report=result.report)
+        for notice in result.notices:
+            self._send(editor, notice if result.report else notice[:1000])
+        return batch
+
+    def _schedule_recipient(self, settings):
+        if settings.recipient_id in self.editors:
+            return settings.recipient_id
+        if settings.recipient_id is None and len(self.editors) == 1:
+            return next(iter(self.editors))
+        return None
+
+    def _schedule_menu(self, editor):
+        if self.schedule is None:
+            raise ValueError("Расписание не настроено.")
+        settings = self.schedule.load()
+        recipient = self._schedule_recipient(settings)
+        lines = ["Автоматический сбор новостей", f"Состояние: {'включён' if settings.enabled else 'на паузе'}",
+                 f"Каждый день: {', '.join(settings.times)} ({settings.timezone})",
+                 f"Режим: {MODES[settings.mode]}", f"Тема: {settings.query or self.default_query}",
+                 f"Получатель: {'ты' if recipient == editor else recipient or 'не выбран'}"]
+        last = self.store.last_scheduled_run()
+        if last:
+            states = {"running": "идёт сбор", "completed": "завершён", "failed": "ошибка", "interrupted": "прерван"}
+            lines.append(f"Последний запуск: {last['slot']} — {states.get(last['state'], last['state'])}")
+            if last["error"]:
+                lines.append(last["error"])
+        options = [("Приостановить", {"kind": "schedule_disable"})] if settings.enabled else [
+            ("Включить сбор", {"kind": "schedule_enable"})]
+        options += [("Изменить время", {"kind": "schedule_times"}),
+                    ("Изменить тему", {"kind": "schedule_topic"})]
+        options += [(f"Режим: {label}", {"kind": "schedule_mode", "mode": mode})
+                    for mode, label in MODES.items() if mode != settings.mode]
+        self._send(editor, "\n".join(lines), options)
+
+    def _schedule_change(self, editor, **changes):
+        if self.schedule is None:
+            raise ValueError("Расписание не настроено.")
+        self.schedule.update(**changes)
+        self._schedule_menu(editor)
+
+    def recover_schedule(self):
+        for row in self.store.interrupt_scheduled_runs():
+            if row["recipient_id"] in self.editors:
+                self._report(row["recipient_id"], f"Автосбор {row['slot']} прерван перезапуском службы. "
+                             "Проверь /latest; при необходимости запусти поиск вручную.")
+
+    def tick_schedule(self, now=None):
+        if not self.schedule or not self.international_news:
+            return
+        try:
+            settings = self.schedule.load()
+            if not settings.enabled:
+                return
+            editor = self._schedule_recipient(settings)
+            if editor is None:
+                raise ValueError("Получатель автоматического сбора не входит в список редакторов.")
+            slot = settings.due(now or datetime.now(timezone.utc))
+            self.schedule_issue = None
+        except ValueError as error:
+            if str(error) != self.schedule_issue:
+                LOGGER.warning("Расписание: %s", error)
+                self.schedule_issue = str(error)
+            return
+        if slot is None:
+            return
+        slot_key = slot.isoformat(timespec="minutes")
+        topic = settings.query or self.default_query
+        with self.lock:
+            if "search" in self.running:
+                return
+            run_id = self.store.claim_scheduled_run(slot_key, editor, settings.mode, topic)
+            if run_id is None:
+                return
+            self.running.add("search")
+
+        def run():
+            batch = None
+            try:
+                self.telegram.message(editor, f"Автоматический сбор {slot.strftime('%d.%m %H:%M')} · {MODES[settings.mode]}")
+                batch = self._collect_news(editor, topic, settings.mode, -run_id)
+                self._cards(editor, batch)
+            except Exception as error:
+                rows = self.store.query("SELECT id FROM batches WHERE request_id=?", (-run_id,))
+                batch = rows[0]["id"] if rows else batch
+                detail = str(error) if isinstance(error, (SearchError, ModelError, TelegramError, ValueError)) else "Сбой сбора."
+                self.store.finish_scheduled_run(run_id, "failed", batch, detail)
+                self._report(editor, f"Автосбор {slot.strftime('%d.%m %H:%M')} не завершён: {detail}. Проверь /latest.")
+            else:
+                self.store.finish_scheduled_run(run_id, "completed", batch)
+
+        try:
+            self.executor.submit(self._run, editor, "search", run)
+        except Exception:
+            with self.lock:
+                self.running.discard("search")
+            self.store.finish_scheduled_run(run_id, "failed", error="Не удалось запустить фоновую задачу.")
 
     def _background(self, editor, key, notice, action):
         with self.lock:
@@ -276,6 +384,20 @@ class EditorBot:
         if kind in {"latest", "drafts"}:
             (self._cards if kind == "latest" else self._drafts)(editor)
             return
+        if kind.startswith("schedule"):
+            if kind == "schedule":
+                self._schedule_menu(editor)
+            elif kind == "schedule_enable":
+                self._schedule_change(editor, enabled=True, recipient_id=editor)
+            elif kind == "schedule_disable":
+                self._schedule_change(editor, enabled=False)
+            elif kind == "schedule_mode":
+                self._schedule_change(editor, mode=action["mode"])
+            elif kind == "schedule_times":
+                self._ask(editor, action, "Ответь временем по расписанию, например 10:00, 18:00.")
+            elif kind == "schedule_topic":
+                self._ask(editor, action, "Ответь темой сбора или напиши «-» для темы по умолчанию.")
+            return
         event = self.store.event(action["event"])
         if kind == "preview":
             self._preview(editor, event, action.get("version"))
@@ -313,10 +435,19 @@ class EditorBot:
         self.store.set_reply(editor, message_id, action)
 
     def _presets(self, editor, event):
-        self._send(editor, f"#{event['id']} · Выбери площадки", [
+        options = [
             self._option(event, settings["label"][:100], "generate", preset=name)
-            for name, settings in self.workflow.channels["presets"].items()
-        ])
+            for name, settings in self._available_presets().items()
+        ]
+        if not options:
+            self.telegram.message(editor, "Нет настроенных площадок публикации. Проверь настройки каналов.")
+            return
+        self._send(editor, f"#{event['id']} · Выбери площадки", options)
+
+    def _available_presets(self):
+        channels = self.workflow.channels["channels"]
+        return {name: preset for name, preset in self.workflow.channels["presets"].items()
+                if all(self.publisher.configured_destination(channels[channel]) for channel in preset["channels"])}
 
     def _research_brief(self, source, facts, *, saved_excerpt=""):
         source_kind = "live_article"
@@ -337,6 +468,8 @@ class EditorBot:
         return brief, source_kind
 
     def _generate(self, editor, event, preset):
+        if preset not in self._available_presets():
+            raise ValueError("Площадки этого набора не настроены. Выбери доступный набор заново.")
         def run():
             card = self.store.news_card(event["id"])
             source = {"title": event["title"], "url": card.url if card else event["url"], "published_at": None}
@@ -432,7 +565,7 @@ class EditorBot:
         options = [self._option(event, "История версий", "history")]
         rows = self.store.delivery_status(event["id"], event["version"])
         labels = self.workflow.channels["channels"]
-        statuses = {"pending": "ожидает доставки", "published": "опубликовано", "failed": "отказ API",
+        statuses = {"pending": "ожидает доставки", "published": "опубликовано", "failed": "отказ API", "deleted": "удалено",
                     "sending": "отправка начата, требуется сверка при остановке",
                     "uncertain": "результат требует сверки"}
         lines = ["Согласовано."]
@@ -445,7 +578,7 @@ class EditorBot:
                 lines.extend(json.loads(row["receipt"]).get("links", []))
             if row["error"]:
                 lines.append(row["error"])
-            destination = destination_for(settings)
+            destination = self.publisher.configured_destination(settings)
             if destination and row["state"] in {"pending", "failed"}:
                 targets[row["channel"]] = destination
                 options.append(self._option(event, f"Опубликовать: {channel}", "publish",
@@ -459,7 +592,7 @@ class EditorBot:
     def _publish(self, editor, event, action):
         targets = action["targets"]
         registry = self.workflow.channels["channels"]
-        if any(destination_for(registry.get(channel, {})) != destination
+        if any(self.publisher.configured_destination(registry.get(channel, {})) != destination
                for channel, destination in targets.items()):
             raise ValueError("Настройки площадок изменились. Открой выпуск заново.")
 
@@ -503,7 +636,7 @@ class EditorBot:
         elif kind == "approve":
             self.store.approve(event["id"], event["stamp"], action["fingerprint"], editor)
             self.telegram.message(editor, "Версия согласована. Для каждой площадки создана запись на доставку.")
-            if any(destination_for(self.workflow.channels["channels"].get(channel, {}))
+            if any(self.publisher.configured_destination(self.workflow.channels["channels"].get(channel, {}))
                    for channel in draft.release["materials"]):
                 self._delivery_status(editor, self.store.event(event["id"]), draft)
 
@@ -532,8 +665,15 @@ class EditorBot:
         self._background(editor, event["id"], "Обновляю справку и повторяю проверку.", run)
 
     def _receive_reply(self, editor, message_id, action, text):
-        event = self.store.event(action["event"])
         kind = action["kind"]
+        if kind in {"schedule_times", "schedule_topic"}:
+            if kind == "schedule_times":
+                self._schedule_change(editor, times=parse_times(text))
+            else:
+                self._schedule_change(editor, query="" if text == "-" else text)
+            self.store.clear_reply(editor, message_id)
+            return
+        event = self.store.event(action["event"])
         if not text or len(text) > 10_000:
             raise ValueError("Пришли непустой текст до 10 000 символов.")
         self.store.require(event, action["stamp"], {"new"} if kind == "facts" else {"draft"})

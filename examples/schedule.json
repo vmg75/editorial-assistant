@@ -1,0 +1,9 @@
+{
+  "enabled": false,
+  "times": ["10:00"],
+  "timezone": "Europe/Moscow",
+  "mode": "news",
+  "query": "",
+  "recipient_id": null,
+  "catch_up_minutes": 60
+}
