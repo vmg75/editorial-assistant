@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 MATERIAL_FIELDS = {
     "telegram": ("content",),
+    "vk": ("content",),
     "site": ("slug", "title", "summary", "body"),
 }
 

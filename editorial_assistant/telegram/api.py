@@ -18,7 +18,7 @@ class Telegram:
     def __init__(self, token):
         self.url = "https://api.telegram.org/bot" + token
 
-    def call(self, method, payload, *, timeout=15, attachment=None):
+    def call(self, method, payload, *, timeout=15, attachment=None, attachment_field="document"):
         content_type = "application/json"
         if attachment is None:
             body = json.dumps(payload).encode()
@@ -30,7 +30,7 @@ class Telegram:
                 for key, value in payload.items()
             ]
             form.append(
-                (f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
+                (f'--{boundary}\r\nContent-Disposition: form-data; name="{attachment_field}"; '
                  f'filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n').encode()
             )
             body = b"".join([*form, content, f"\r\n--{boundary}--\r\n".encode()])
@@ -92,3 +92,7 @@ class Telegram:
     def document(self, chat, filename, mime, data, caption):
         # A document preserves the exact image bytes considered at approval.
         self.call("sendDocument", {"chat_id": chat, "caption": caption}, attachment=(filename, mime, data))
+
+    def photo(self, chat, filename, mime, data, caption=""):
+        return self.call("sendPhoto", {"chat_id": chat, "caption": caption},
+                         attachment=(filename, mime, data), attachment_field="photo", timeout=60)["message_id"]

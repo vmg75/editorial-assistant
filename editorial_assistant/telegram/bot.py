@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 import logging
 from threading import Event, Lock, Thread
 
@@ -6,6 +7,7 @@ from ..collectors.base import Candidate, article_key, collect_candidates
 from ..collectors.article import ArticleLoader, ArticleUnavailable
 from ..collectors.yandex import SearchError
 from ..editorial.agents import split_legacy_brief
+from ..editorial.delivery import Publisher, destination_for
 from ..editorial.news import NEWS_LABELS, describe_card
 from ..editorial.store import StaleAction
 from ..models.base import ModelError
@@ -30,7 +32,7 @@ HELP = (
 
 class EditorBot:
     def __init__(self, telegram, store, workflow, collectors, editors, default_query, *, international_news=None,
-                 article_loader=None, alternative_sources=None):
+                 article_loader=None, alternative_sources=None, publisher=None):
         self.telegram = telegram
         self.store = store
         self.workflow = workflow
@@ -40,6 +42,7 @@ class EditorBot:
         self.international_news = international_news
         self.article_loader = article_loader or ArticleLoader()
         self.alternative_sources = alternative_sources
+        self.publisher = publisher or Publisher(telegram, store)
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.running = set()
         self.lock = Lock()
@@ -298,6 +301,9 @@ class EditorBot:
                 self._presets(editor, event)
             else:
                 self._generate(editor, event, action["preset"])
+        elif kind == "publish":
+            self.store.require(event, action["stamp"], {"approved"})
+            self._publish(editor, event, action)
         else:
             self.store.require(event, action["stamp"], {"draft"})
             self._draft_action(editor, event, action)
@@ -366,14 +372,17 @@ class EditorBot:
                                       f"{original['url']}\nИсточник текста: {source['url']}\n{replacement.reason}")
             if source_kind == "editor_facts":
                 self.telegram.message(editor, "Источник не загрузился. Для черновика использованы подтверждённые факты редактора.")
+            channels = self.workflow.channels
+            with_image = any(channels["channels"][key]["type"] != "vk"
+                             for key in channels["presets"][preset]["channels"])
             draft = self.workflow.prepare({
                 "schema_version": "editorial-release/v1", "event_id": str(event["id"]),
                 "source": source, "preset": preset,
-            }, brief)
+            }, brief, with_image=with_image)
             self.store.save_draft(event["id"], event["stamp"], draft)
             self._preview(editor, self.store.event(event["id"]))
 
-        self._background(editor, event["id"], "Готовлю текст и рисунок.", run)
+        self._background(editor, event["id"], "Готовлю материалы выпуска.", run)
 
     def _text(self, editor, text):
         for start in range(0, len(text), 1500):
@@ -408,24 +417,55 @@ class EditorBot:
             options += [
                 self._option(event, "Замечание к тексту", "text_menu"),
                 self._option(event, "Заменить текст вручную", "manual_menu"),
-                self._option(event, "Замечание к рисунку", "image"),
-                self._option(event, "Обновить справку и проверить", "refresh_brief"),
-                self._option(event, "Согласовать", "confirm", fingerprint=draft.fingerprint),
             ]
+            if draft.illustration:
+                options.append(self._option(event, "Замечание к рисунку", "image"))
+            options += [self._option(event, "Обновить справку и проверить", "refresh_brief"),
+                        self._option(event, "Согласовать", "confirm", fingerprint=draft.fingerprint)]
         status = "Предпросмотр сохранён."
         if event["state"] == "approved" and event["version"] == version:
-            rows = self.store.query(
-                "SELECT channel,state FROM deliveries WHERE event_id=? AND version=? ORDER BY channel",
-                (event["id"], version),
-            )
+            rows = self.store.delivery_status(event["id"], version)
             labels = self.workflow.channels["channels"]
-            statuses = {"pending": "ожидает доставки"}
+            statuses = {"pending": "ожидает доставки", "published": "опубликовано", "failed": "отказ API",
+                        "sending": "отправка начата, требуется сверка при остановке",
+                        "uncertain": "результат требует сверки"}
             lines = ["Согласовано."]
+            targets = {}
             for row in rows:
-                channel = labels.get(row["channel"], {}).get("label", row["channel"])
+                settings = labels.get(row["channel"], {})
+                channel = settings.get("label", row["channel"])
                 lines.append(f"{channel} — {statuses.get(row['state'], row['state'])}")
+                if row["receipt"]:
+                    lines.extend(json.loads(row["receipt"]).get("links", []))
+                if row["error"]:
+                    lines.append(row["error"])
+                destination = destination_for(settings)
+                if destination and row["state"] in {"pending", "failed"}:
+                    targets[row["channel"]] = destination
+                    options.append(self._option(event, f"Опубликовать: {channel}", "publish",
+                                                targets={row["channel"]: destination}, fingerprint=draft.fingerprint))
+            if len(targets) > 1:
+                options.append(self._option(event, "Опубликовать на всех доступных площадках", "publish",
+                                            targets=targets, fingerprint=draft.fingerprint))
             status = "\n".join(lines)
         self._send(editor, status, options)
+
+    def _publish(self, editor, event, action):
+        targets = action["targets"]
+        registry = self.workflow.channels["channels"]
+        if any(destination_for(registry.get(channel, {})) != destination
+               for channel, destination in targets.items()):
+            raise ValueError("Настройки площадок изменились. Открой выпуск заново.")
+
+        def run():
+            for channel, destination in targets.items():
+                try:
+                    self.publisher.publish(event["id"], event["version"], channel, destination, action["fingerprint"])
+                except StaleAction:
+                    continue
+            self._preview(editor, self.store.event(event["id"]))
+
+        self._background(editor, event["id"], "Публикую согласованные материалы.", run)
 
     def _draft_action(self, editor, event, action):
         kind = action["kind"]
@@ -457,6 +497,9 @@ class EditorBot:
         elif kind == "approve":
             self.store.approve(event["id"], event["stamp"], action["fingerprint"], editor)
             self.telegram.message(editor, "Версия согласована. Для каждой площадки создана запись на доставку.")
+            if any(destination_for(self.workflow.channels["channels"].get(channel, {}))
+                   for channel in draft.release["materials"]):
+                self._preview(editor, self.store.event(event["id"]))
 
     def _refresh_brief(self, editor, event, draft):
         def run():

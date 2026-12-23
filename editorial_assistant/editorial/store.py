@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS deliveries (
     PRIMARY KEY(event_id, version, channel),
     FOREIGN KEY(event_id, version) REFERENCES drafts(event_id, version)
 );
+CREATE TABLE IF NOT EXISTS delivery_attempts (
+    id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, version INTEGER NOT NULL, channel TEXT NOT NULL,
+    destination TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'sending', receipt TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at TEXT,
+    FOREIGN KEY(event_id, version, channel) REFERENCES deliveries(event_id, version, channel)
+);
 CREATE TABLE IF NOT EXISTS actions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, editor INTEGER NOT NULL, payload TEXT NOT NULL
 );
@@ -277,6 +284,45 @@ class EditorialStore:
                  for channel in json.loads(draft["release"])["materials"]],
             )
             db.execute("UPDATE events SET state='approved',stamp=stamp+1 WHERE id=?", (event_id,))
+
+    def start_delivery(self, event_id, version, channel, fingerprint, destination):
+        with self.transaction() as db:
+            updated = db.execute(
+                """UPDATE deliveries SET state='sending' WHERE event_id=? AND version=? AND channel=?
+                   AND fingerprint=? AND state IN ('pending','failed')
+                   AND EXISTS (SELECT 1 FROM events WHERE id=? AND version=? AND state='approved')""",
+                (event_id, version, channel, fingerprint, event_id, version),
+            )
+            if updated.rowcount != 1:
+                raise StaleAction("Доставка уже начата, выполнена или требует сверки.")
+            return db.execute(
+                "INSERT INTO delivery_attempts(event_id,version,channel,destination) VALUES (?,?,?,?)",
+                (event_id, version, channel, json.dumps(destination)),
+            ).lastrowid
+
+    def delivery_progress(self, attempt_id, receipt):
+        with self.transaction() as db:
+            db.execute("UPDATE delivery_attempts SET receipt=? WHERE id=? AND state='sending'",
+                       (json.dumps(receipt), attempt_id))
+
+    def finish_delivery(self, attempt_id, state, receipt, error=""):
+        if state not in {"published", "failed", "uncertain"}:
+            raise ValueError("Неизвестный итог доставки.")
+        with self.transaction() as db:
+            attempt = db.execute("SELECT * FROM delivery_attempts WHERE id=? AND state='sending'",
+                                 (attempt_id,)).fetchone()
+            if attempt is None:
+                raise StaleAction("Попытка доставки уже завершена.")
+            db.execute("""UPDATE delivery_attempts SET state=?,receipt=?,error=?,finished_at=CURRENT_TIMESTAMP
+                          WHERE id=?""", (state, json.dumps(receipt), error, attempt_id))
+            db.execute("UPDATE deliveries SET state=? WHERE event_id=? AND version=? AND channel=?",
+                       (state, attempt['event_id'], attempt['version'], attempt['channel']))
+
+    def delivery_status(self, event_id, version):
+        return self.query("""SELECT d.*, a.receipt, a.error FROM deliveries d LEFT JOIN delivery_attempts a
+            ON a.id=(SELECT max(id) FROM delivery_attempts WHERE event_id=d.event_id AND version=d.version
+                     AND channel=d.channel) WHERE d.event_id=? AND d.version=? ORDER BY d.channel""",
+                          (event_id, version))
 
     def buttons(self, editor, options):
         with self.transaction() as db:
