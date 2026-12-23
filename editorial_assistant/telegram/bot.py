@@ -29,6 +29,7 @@ HELP = (
     "/drafts — черновики, версии и согласованные выпуски\n"
     "/draft номер [версия] — открыть конкретный выпуск\n"
     "/schedule — настроить автоматический сбор\n"
+    "/demo — учебная демонстрация\n"
     "/cancel — отменить ввод замечания или текста"
 )
 
@@ -48,12 +49,15 @@ class EditorBot:
         self.publisher = publisher or Publisher(telegram, store)
         self.schedule = schedule
         self.schedule_issue = None
+        self.demo_sessions = {}
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.running = set()
         self.lock = Lock()
 
     def close(self):
         self.executor.shutdown()
+        for session in self.demo_sessions.values():
+            session.close()
 
     def handle(self, update):
         callback = update.get("callback_query")
@@ -63,6 +67,36 @@ class EditorBot:
         if actor not in self.editors or chat.get("type") != "private" or chat.get("id") != actor:
             if callback:
                 self.telegram.answer(callback["id"], "Доступ закрыт.")
+            return
+        text = message.get("text", "").strip()
+        command = text.split(" ", 1)[0].split("@", 1)[0]
+        if not callback and command == "/demo":
+            from ..demo import TelegramDemoSession
+            if actor not in self.demo_sessions:
+                self.demo_sessions[actor] = TelegramDemoSession(self.telegram, actor)
+            self.demo_sessions[actor].start(update["update_id"])
+            return
+        if not callback and command == "/demo_exit":
+            session = self.demo_sessions.pop(actor, None)
+            if session:
+                session.close()
+            self.telegram.message(actor, "Демонстрация завершена. Открыт рабочий режим.")
+            return
+        if callback and (callback.get("data") or "").startswith("demo:"):
+            session = self.demo_sessions.get(actor)
+            if session:
+                session.handle(update)
+            else:
+                self.telegram.answer(callback["id"], "Демонстрация завершена. Открой /demo.")
+            return
+        if callback and actor in self.demo_sessions:
+            self.telegram.answer(callback["id"], "Рабочие кнопки доступны после /demo_exit.")
+            return
+        if not callback and actor in self.demo_sessions:
+            if command.startswith("/") and command not in {"/latest", "/drafts", "/draft", "/cancel"}:
+                self.telegram.message(actor, "Для выхода из демонстрации отправь /demo_exit.")
+            else:
+                self.demo_sessions[actor].handle(update)
             return
         try:
             if callback:

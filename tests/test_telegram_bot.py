@@ -186,6 +186,30 @@ class BotTest(unittest.TestCase):
         self.send("/search ещё один поиск")
         self.assertNotIn(2, [event["id"] for event in self.store.latest()])
 
+    def test_telegram_demo_is_isolated_and_never_publishes(self):
+        with patch("editorial_assistant.demo.TelegramDemoSession.start") as start:
+            self.send("/demo")
+            session = self.bot.demo_sessions[42]
+            session.bot.executor.shutdown()
+            session.bot.executor = ImmediateExecutor()
+        session.start(self.counter)
+        self.assertEqual(len(self.store.query("SELECT * FROM batches")), 0)
+        self.assertEqual(len(session.bot.store.latest()), 3)
+        self.click("Выбрать")
+        self.click("Учебный Telegram")
+        self.click("Согласовать")
+        self.click("Подтвердить версию")
+        with patch.object(self.telegram, "photo", create=True) as photo:
+            self.click("Опубликовать: Учебный Telegram")
+        photo.assert_not_called()
+        self.assertEqual(session.bot.store.query("SELECT state FROM deliveries")[0]["state"], "published")
+        self.assertFalse(self.store.query("SELECT * FROM deliveries"))
+        self.send("/news")
+        self.assertIn("/demo_exit", self.telegram.messages[-1][1])
+        self.send("/demo_exit")
+        self.assertNotIn(42, self.bot.demo_sessions)
+        self.assertFalse(self.search.queries)
+
     def test_defer_returns_after_restart_for_a_new_search(self):
         self.send("/search первая подборка", update_id=400)
         self.click("Отложить")
