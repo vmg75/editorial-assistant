@@ -1,4 +1,4 @@
-# Service and journal access for the human operator on tw.
+# Service and journal access for the human operator on the server.
 vlad ALL=(root) NOPASSWD: /usr/bin/systemctl start editorial-assistant.service, /usr/bin/systemctl stop editorial-assistant.service, /usr/bin/systemctl restart editorial-assistant.service, /usr/bin/journalctl --no-pager --unit=editorial-assistant.service --lines=50
 
 # Edit as the service user while retaining private state-directory permissions.

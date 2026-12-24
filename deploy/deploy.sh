@@ -12,9 +12,9 @@ if [[ ${1:-} == --rollback ]]; then
     git merge-base --is-ancestor "$revision" "$main"
     shift 2
 fi
-host=${1:-codex@tw.ggrn.ru}
-if [[ $# -gt 1 || $host == -* ]]; then
-    echo 'Использование: bash deploy/deploy.sh [--rollback SHA] [SSH-адрес]' >&2
+host=${1:-}
+if [[ $# -ne 1 || -z $host || $host == -* ]]; then
+    echo 'Использование: bash deploy/deploy.sh [--rollback SHA] SSH-адрес' >&2
     exit 2
 fi
 
