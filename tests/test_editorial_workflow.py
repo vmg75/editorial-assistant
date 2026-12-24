@@ -81,7 +81,7 @@ class WorkflowTest(unittest.TestCase):
         models = Models(
             self.routes, {"source": self.analyzer, "author": self.writer}, {"artist": self.illustrator}
         )
-        self.registry = json.loads((ROOT / "examples/channels.json").read_text(encoding="utf-8"))
+        self.registry = json.loads((ROOT / "examples/channels-expanded.json").read_text(encoding="utf-8"))
         self.example = json.loads((ROOT / "examples/telegram-and-site.json").read_text(encoding="utf-8"))
         self.workflow = Orchestrator(models, self.registry)
 
